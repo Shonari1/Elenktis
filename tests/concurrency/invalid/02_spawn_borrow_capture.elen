@@ -1,0 +1,13 @@
+// expect-error: ELEN-OWN-0007
+module fixtures.concurrency.invalid_spawn_borrow_capture
+
+import core.concurrency
+
+pub async fn main() -> Int {
+    let x: Int = 42
+    let r = &x
+    let t: Task<Int> = spawn(|| -> Int {
+        return *r
+    })
+    return await t
+}

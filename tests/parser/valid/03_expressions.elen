@@ -1,0 +1,32 @@
+// FIXTURE: valid
+// COVERS: expression, logical_or, logical_and, equality, comparison, additive, multiplicative, unary, postfix, call_suffix, argument_list, member_suffix, index_suffix, try_suffix, primary, array_literal, map_literal, map_entry, struct_literal, field_init, lambda_expr, await_expr, match_expr
+module fixtures.parser.expressions
+
+pub type Pair struct {
+    pub left: Int
+    pub right: Int
+}
+
+pub async fn eval_all(arr: List<Int>, target: Int) -> Result<Int, Error> {
+    var local_val: Int = target
+    let logic = true || false && !false
+    let cmp = (1 < 2) == (3 <= 4) && (5 > 4) != (6 >= 7)
+    let arith = 1 + 2 * 3 - 4 / 2 % 2
+    let unary_vals = -1 + (+2)
+    let ref_immut = &arith
+    let deref_val = *ref_immut
+    let ref_mut = &mut local_val
+    let list_lit = [1, 2, 3,]
+    let map_lit = { "a": 1, "b": 2, }
+    let struct_lit = Pair { left: list_lit[0], right: map_lit["b"], }
+    let mapper = |x: Int, y: Int| -> Int {
+        return x + y
+    }
+    let called = mapper(struct_lit.left, struct_lit.right)
+    let waited = await async_helper(called)?
+    let matched = match cmp {
+        true => waited,
+        false => 0,
+    }
+    return Ok(matched)
+}

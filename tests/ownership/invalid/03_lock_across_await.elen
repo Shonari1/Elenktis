@@ -1,0 +1,12 @@
+// expect-error: ELEN-OWN-0008
+module fixtures.ownership.invalid_lock_across_await
+
+async fn remote_step() -> Int {
+    return 1
+}
+
+pub async fn hold_lock_over_await(mx: Mutex<Int>) -> Int {
+    let guard = mx.lock()
+    let v = await remote_step()
+    return v + guard
+}

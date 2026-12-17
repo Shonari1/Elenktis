@@ -1,0 +1,22 @@
+// expect-error: ELEN-SEM-0012
+module fixtures.proxy.invalid_impure_authorize
+
+backend B {
+    origin = "https://api.internal"
+    connect_timeout = 1s
+}
+
+proxy P {
+    listen = "0.0.0.0:8080"
+    use_backend = B
+    limits { max_body_bytes = 4KB }
+    request R {
+        id = "r.v1"
+        method = GET
+        path = "/items"
+        authorize {
+            let ok = true
+            ok
+        }
+    }
+}

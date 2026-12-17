@@ -1,0 +1,82 @@
+module fixtures.proxy.valid_account
+
+import proxy
+
+pub backend AccountOrigin {
+    origin = "https://accounts.internal"
+    tls = required
+    connect_timeout = 2s
+    request_timeout = 10s
+    max_connections = 200
+    allow_redirects = false
+}
+
+fn check_profile(ctx: HookContext, body: ValidatedBody) -> Result<HookDecision, Error> {
+    return Ok(proxy.allow())
+}
+
+pub proxy AccountEdge {
+    listen = "0.0.0.0:9000"
+    use_backend = AccountOrigin
+
+    limits {
+        max_header_bytes = 16KB
+        max_body_bytes = 64KB
+        max_response_bytes = 256KB
+        max_query_bytes = 8KB
+        max_concurrent_requests = 1000
+        max_tasks_per_request = 8
+        max_hook_fuel = 100000
+        max_hook_memory = 2MB
+        request_timeout = 10s
+        queue_capacity = 250
+        max_json_depth = 64
+        max_array_items = 512
+    }
+
+    request GetAccount {
+        id = "accounts.get.v1"
+        method = GET
+        path = "/v1/accounts/{id}"
+        authentication = jwt
+        signature = required
+        replay_protection {
+            enabled = true
+            nonce_required = true
+            max_age = 60s
+            clock_skew = 5s
+            store = distributed
+        }
+        authorize {
+            subject.authenticated && subject.id == resource.owner_id
+        }
+    }
+
+    request GetCurrentAccount {
+        id = "accounts.me.v1"
+        method = GET
+        path = "/v1/accounts/me"
+        authentication = session
+        signature = required
+    }
+
+    request UpdateProfile {
+        id = "accounts.update.v1"
+        method = POST
+        path = "/v1/accounts/profile"
+        content_type = "application/json"
+        authentication = session
+        signature = required
+        unknown_fields = reject
+        duplicate_fields = reject
+        body {
+            display_name: String where length(display_name) >= 2 && length(display_name) <= 64
+            bio: String?
+        }
+        authorize {
+            subject.id == resource.owner_id
+        }
+    }
+
+    hook after_schema_validation = check_profile
+}

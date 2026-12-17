@@ -1,0 +1,31 @@
+// FIXTURE: valid
+// COVERS: IntLit, FloatLit, StringLit, BytesLit, DurationLit, SizeLit, Bool, null
+module fixtures.lexer.literals
+
+pub fn literal_corpus() -> Bool {
+    let dec: Int = 1_000_000
+    let hex: Int = 0xDEAD_BEEF
+    let bin: Int = 0b1010_0101
+    let flt1: F64 = 3.14159
+    let flt2: F64 = 6.022e23
+    let flt3: F64 = 1.5e-4
+    let txt: String = "line1\nline2\t\"quoted\"\\slash\r\u{1F600}"
+    let raw: Bytes = b"binary-payload"
+    let ok: Bool = true
+    let no: Bool = false
+    let absent: String? = null
+    let d1: Duration = 500ns
+    let d2: Duration = 250us
+    let d3: Duration = 100ms
+    let d4: Duration = 30s
+    let d5: Duration = 5m
+    let d6: Duration = 2h
+    let s1: UInt = 64B
+    let s2: UInt = 16KB
+    let s3: UInt = 4MB
+    let s4: UInt = 1GB
+    let s5: UInt = 16KiB
+    let s6: UInt = 2MiB
+    let s7: UInt = 1GiB
+    return ok && !no
+}

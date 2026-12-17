@@ -1,0 +1,7 @@
+// FIXTURE: invalid
+// EXPECT_ERROR: ELEN-PAR-0001 missing module declaration at start of file
+import core.result
+
+pub fn main() -> Int {
+    return 0
+}

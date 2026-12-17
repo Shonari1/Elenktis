@@ -1,0 +1,5 @@
+// FIXTURE: invalid
+// EXPECT_ERROR: ELEN-LEX-0001 invalid identifier character
+module fixtures.lexer.invalid_ident
+
+let αβγ = 42

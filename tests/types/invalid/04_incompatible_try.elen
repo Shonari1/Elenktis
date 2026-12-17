@@ -1,0 +1,12 @@
+// expect-error: ELEN-TYP-0012
+module fixtures.types.invalid_try_propagation
+
+fn parse_count() -> Result<Int, Error> {
+    let ok: Result<Int, Error> = Ok(42)
+    return ok
+}
+
+pub fn run() -> Option<Int> {
+    let n = parse_count()?
+    return Some(n)
+}

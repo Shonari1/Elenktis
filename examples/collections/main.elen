@@ -1,0 +1,46 @@
+/// Collections, encoding, time, math, UUID, and testing stdlib showcase.
+module collections_demo
+
+import core.collections
+import core.encoding
+import core.logging
+import core.math
+import core.string
+import core.testing
+import core.time
+import core.uuid
+
+/// Builds and inspects deterministic collections across Elenktis stdlib primitives.
+pub fn summarize_tags(raw: String) -> Result<Int, Error> {
+    let trimmed: String = raw.trim()
+    let parts: List<String> = trimmed.split(",")
+    let unique: Set<String> = collections.set_new()
+    let counts: OrderedMap<String, Int> = collections.ordered_map_new()
+    for part in parts {
+        let n: Int = part.trim().len()
+        unique.insert(part.trim())
+        counts.insert(part.trim(), n)
+    }
+    let encoded: Bytes = trimmed.bytes()
+    let hex_str: String = encoding.hex_encode(encoded)
+    let clamped: Int = math.clamp(counts.len() + hex_str.len(), 1, 1000)
+    let id: UUID = uuid.new_v4()
+    let now: Timestamp = time.now()
+    if !string.starts_with(id.to_string(), "00000000-0000-0000-0000") && now.unix_millis() > 0 {
+        logging.info("tags processed")
+    }
+    return Ok(unique.len() + clamped)
+}
+
+pub fn main() -> Int {
+    let total: Result<Int, Error> = summarize_tags(" alpha, beta , alpha ")
+    if total.is_ok() {
+        return 0
+    }
+    return 1
+}
+
+pub fn test_summarize_tags() -> () {
+    let res: Result<Int, Error> = summarize_tags("alpha, beta, alpha")
+    testing.assert(res.is_ok(), "summarize_tags should succeed")
+}

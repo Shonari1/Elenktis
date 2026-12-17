@@ -1,0 +1,5 @@
+// FIXTURE: invalid
+// EXPECT_ERROR: ELEN-LEX-0002 malformed integer literal underscore
+module fixtures.lexer.invalid_int
+
+let bad = 1__000

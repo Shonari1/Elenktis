@@ -1,0 +1,8 @@
+// FIXTURE: invalid
+// EXPECT_ERROR: ELEN-PAR-0005 missing braces on if statement block
+module fixtures.parser.missing_braces
+
+pub fn bad(cond: Bool) -> Int {
+    if cond return 1
+    return 0
+}

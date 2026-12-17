@@ -1,0 +1,5 @@
+// FIXTURE: invalid
+// EXPECT_ERROR: ELEN-LEX-0003 invalid escape sequence
+module fixtures.lexer.invalid_escape
+
+let bad = "hello\qworld"

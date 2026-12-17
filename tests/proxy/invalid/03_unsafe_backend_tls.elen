@@ -1,0 +1,8 @@
+// expect-error: ELEN-PRX-0003
+module fixtures.proxy.invalid_unsafe_backend_tls
+
+backend B {
+    origin = "http://remote.example.com"
+    tls = required
+    connect_timeout = 1s
+}

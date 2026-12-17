@@ -1,0 +1,47 @@
+module fixtures.types.valid_generics
+
+import core.logging
+
+pub type Pair<K: Hash + Eq, V> struct {
+    pub key: K
+    pub value: V
+}
+
+pub type Choice<T> enum {
+    Left(T),
+    Right(String),
+}
+
+pub type Swapped<A, B> struct {
+    pub first: A
+    pub second: B
+}
+
+pub fn swap_pair<K: Hash + Eq, V>(p: Pair<K, V>) -> Swapped<V, K> {
+    return Swapped { first: p.value, second: p.key }
+}
+
+pub fn handle_choice(c: Choice<Int>) -> Int {
+    match c {
+        Choice.Left => { return 1 }
+        Choice.Right => { return 2 }
+    }
+    return 0
+}
+
+pub async fn fetch_score(items: List<Int>) -> Result<Int, Error> {
+    var total: Int = 0
+    for item in items {
+        total += item
+    }
+    let res = await compute_async(total)
+    let checked = res?
+    let p = Pair { key: "total", value: checked }
+    let swapped = swap_pair(p)
+    logging.info("done")
+    return Ok(checked)
+}
+
+async fn compute_async(n: Int) -> Result<Int, Error> {
+    return Ok(n * 2)
+}

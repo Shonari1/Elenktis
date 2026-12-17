@@ -1,0 +1,6 @@
+// FIXTURE: invalid
+// EXPECT_ERROR: ELEN-LEX-0005 unterminated block comment
+module fixtures.lexer.unterminated_comment
+
+/* unclosed block comment
+let x = 1

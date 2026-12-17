@@ -1,0 +1,289 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"elenktis/compiler/artifact"
+	"elenktis/compiler/source"
+	"elenktis/proxy/artifacts"
+	"elenktis/proxy/lifecycle"
+	"elenktis/proxy/listener"
+	"elenktis/proxy/observability"
+	"elenktis/proxy/replay"
+	"elenktis/proxy/transport"
+	elcrypto "elenktis/stdlib/crypto"
+)
+
+func loadProxyBundle(target string, stderr io.Writer, jsonMode bool, cmdName string) (*artifacts.VerifiedBundle, int) {
+	if strings.HasSuffix(target, ".elrp") {
+		bundle, err := artifacts.LoadFile(target, artifacts.DefaultLoadConfig())
+		if err != nil {
+			return nil, emitCLIError(stderr, jsonMode, cmdName, "ELEN-ART-0002", err.Error())
+		}
+		return bundle, ExitOK
+	}
+	bag := source.NewDiagnosticBag(source.DefaultMaxDiagnostics)
+	units, _, err := loadTargetUnits(target, false, bag)
+	if err != nil {
+		return nil, emitCLIError(stderr, jsonMode, cmdName, "ELEN-CLI-0020", err.Error())
+	}
+	raw, dec, ok := compileUnits(units, bag)
+	if !ok {
+		return nil, writeDiagnosticsResult(stderr, jsonMode, cmdName, ExitError, bag.Diagnostics())
+	}
+	if dec.Header.Kind != artifact.KindELRP {
+		return nil, emitCLIError(stderr, jsonMode, cmdName, "ELEN-PRX-0005", "target contains no proxy or backend declarations (.elrp required)")
+	}
+	bundle, err := artifacts.LoadBytes(raw, artifacts.DefaultLoadConfig())
+	if err != nil {
+		return nil, emitCLIError(stderr, jsonMode, cmdName, "ELEN-PRX-0014", err.Error())
+	}
+	return bundle, ExitOK
+}
+
+func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
+	target := "."
+	hasTarget := false
+	listenAddr, proxyName, tlsCert, tlsKey := "", "", "", ""
+	adminAddr, adminCert, adminKey := "", "", ""
+	adminToken := os.Getenv("ELEN_ADMIN_TOKEN")
+	replayDir, replayURL, replayToken := "", "", os.Getenv("ELEN_REPLAY_TOKEN")
+	configPath, publisherKeyB64 := "", ""
+	subjectSalt := os.Getenv("ELEN_SUBJECT_SALT")
+	var trustedProxyFlags []string
+	devHTTP, allowPriv := false, false
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		val := ""
+		hasNext := i+1 < len(args)
+		consumeFlagVal := func(prefix string) (string, bool) {
+			if strings.HasPrefix(a, prefix+"=") {
+				return strings.TrimPrefix(a, prefix+"="), true
+			}
+			if a == prefix && hasNext {
+				i++
+				return args[i], true
+			}
+			return "", false
+		}
+		switch {
+		case a == "--dev" || a == "--dev-http":
+			devHTTP = true
+		case a == "--allow-private-backends":
+			allowPriv = true
+		case func() bool { v, ok := consumeFlagVal("--listen"); val = v; return ok }():
+			listenAddr = val
+		case func() bool { v, ok := consumeFlagVal("--admin-listen"); val = v; return ok }():
+			adminAddr = val
+		case func() bool { v, ok := consumeFlagVal("--admin-token"); val = v; return ok }():
+			adminToken = val
+		case func() bool { v, ok := consumeFlagVal("--admin-tls-cert"); val = v; return ok }():
+			adminCert = val
+		case func() bool { v, ok := consumeFlagVal("--admin-tls-key"); val = v; return ok }():
+			adminKey = val
+		case func() bool { v, ok := consumeFlagVal("--replay-dir"); val = v; return ok }():
+			replayDir = val
+		case func() bool { v, ok := consumeFlagVal("--replay-url"); val = v; return ok }():
+			replayURL = val
+		case func() bool { v, ok := consumeFlagVal("--replay-token"); val = v; return ok }():
+			replayToken = val
+		case func() bool { v, ok := consumeFlagVal("--subject-salt"); val = v; return ok }():
+			subjectSalt = val
+		case func() bool { v, ok := consumeFlagVal("--trusted-proxies"); val = v; return ok }():
+			for _, p := range strings.Split(val, ",") {
+				if p = strings.TrimSpace(p); p != "" {
+					trustedProxyFlags = append(trustedProxyFlags, p)
+				}
+			}
+		case func() bool { v, ok := consumeFlagVal("--config"); val = v; return ok }():
+			configPath = val
+		case func() bool { v, ok := consumeFlagVal("--auth-config"); val = v; return ok }():
+			configPath = val
+		case func() bool { v, ok := consumeFlagVal("--publisher-key"); val = v; return ok }():
+			publisherKeyB64 = val
+		case func() bool { v, ok := consumeFlagVal("--proxy"); val = v; return ok }():
+			proxyName = val
+		case func() bool { v, ok := consumeFlagVal("--tls-cert"); val = v; return ok }():
+			tlsCert = val
+		case func() bool { v, ok := consumeFlagVal("--tls-key"); val = v; return ok }():
+			tlsKey = val
+		case strings.HasPrefix(a, "-"):
+			return emitUsageError(stderr, jsonMode, "proxy run", fmt.Sprintf("unknown flag %q", a))
+		default:
+			if hasTarget {
+				return emitUsageError(stderr, jsonMode, "proxy run", fmt.Sprintf("unexpected extra argument %q", a))
+			}
+			target = a
+			hasTarget = true
+		}
+	}
+
+	rtCfg, err := loadProxyRuntimeConfig(configPath)
+	if err != nil {
+		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", err.Error())
+	}
+	if adminCert == "" {
+		adminCert = rtCfg.AdminTLSCert
+	}
+	if adminKey == "" {
+		adminKey = rtCfg.AdminTLSKey
+	}
+	if replayURL == "" {
+		replayURL = rtCfg.ReplayURL
+	}
+	if replayToken == "" {
+		replayToken = rtCfg.ReplayToken
+	}
+	if subjectSalt == "" {
+		subjectSalt = rtCfg.SubjectSalt
+	}
+	if publisherKeyB64 == "" {
+		publisherKeyB64 = rtCfg.PublisherPublicKeyB64
+	}
+	trustedProxies := append(append([]string(nil), rtCfg.TrustedProxies...), trustedProxyFlags...)
+
+	tlsCfg, err := buildTLSServerConfig(tlsCert, tlsKey, "public")
+	if err != nil {
+		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0030", err.Error())
+	}
+	if tlsCfg == nil && !devHTTP {
+		return emitUsageError(stderr, jsonMode, "proxy run", "HTTPS TLS certificate (--tls-cert and --tls-key) required unless --dev-http is set")
+	}
+	adminTLSCfg, err := buildTLSServerConfig(adminCert, adminKey, "admin")
+	if err != nil {
+		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0030", err.Error())
+	}
+	if adminAddr != "" && adminTLSCfg == nil && !devHTTP && !isLoopbackListenAddr(adminAddr) {
+		return emitUsageError(stderr, jsonMode, "proxy run", "--admin-tls-cert and --admin-tls-key required for non-loopback --admin-listen")
+	}
+
+	bundle, code := loadProxyBundle(target, stderr, jsonMode, "proxy run")
+	if code != ExitOK {
+		return code
+	}
+
+	var replayStore replay.Store
+	if replayURL != "" {
+		if err := validateEndpointURL(replayURL, devHTTP, "replay"); err != nil {
+			return emitUsageError(stderr, jsonMode, "proxy run", err.Error())
+		}
+		replayStore = &replay.DistributedStore{
+			Backend: &replay.HTTPBackend{
+				Endpoint: replayURL,
+				Token:    replayToken,
+				Client:   buildSafeHTTPClient(allowPriv),
+			},
+		}
+	} else if replayDir != "" {
+		kv, err := replay.NewFileKVBackend(replayDir, 100000, nil)
+		if err != nil {
+			return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-PRX-0016", err.Error())
+		}
+		replayStore = &replay.DistributedStore{Backend: kv}
+	}
+
+	var pubKey []byte
+	if strings.TrimSpace(publisherKeyB64) != "" {
+		pubKey, err = base64.StdEncoding.DecodeString(strings.TrimSpace(publisherKeyB64))
+		if err != nil || len(pubKey) != elcrypto.MLDSA65PublicKeySize {
+			return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", "invalid ML-DSA-65 publisher public key")
+		}
+	}
+
+	auth, err := buildAuthenticatorFromConfig(rtCfg, devHTTP, allowPriv)
+	if err != nil {
+		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", err.Error())
+	}
+	sigVer, err := buildSignatureVerifierFromConfig(rtCfg)
+	if err != nil {
+		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", err.Error())
+	}
+
+	var resLoader listener.ResourceLoader
+	if rtCfg.ResourceLoader != nil && strings.TrimSpace(rtCfg.ResourceLoader.Endpoint) != "" {
+		if err := validateEndpointURL(rtCfg.ResourceLoader.Endpoint, devHTTP, "resource_loader"); err != nil {
+			return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", err.Error())
+		}
+		resLoader = &httpResourceLoader{
+			endpoint: rtCfg.ResourceLoader.Endpoint,
+			token:    rtCfg.ResourceLoader.Token,
+			client:   buildSafeHTTPClient(allowPriv),
+		}
+	}
+
+	var drainDur, cbCooldown time.Duration
+	if rtCfg.DrainTimeout != "" {
+		if drainDur, err = time.ParseDuration(rtCfg.DrainTimeout); err != nil {
+			return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", "invalid drain_timeout")
+		}
+	}
+	if rtCfg.CircuitBreakerCooldown != "" {
+		if cbCooldown, err = time.ParseDuration(rtCfg.CircuitBreakerCooldown); err != nil {
+			return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", "invalid circuit_breaker_cooldown")
+		}
+	}
+
+	obs := observability.NewRecorder(stderr, subjectSalt)
+	var adminAuth lifecycle.AdminAuthenticator
+	if adminToken != "" {
+		adminAuth = lifecycle.SingleTokenAdmin(adminToken, "cli-admin")
+	}
+
+	srv, err := listener.NewServer(listener.Config{
+		Bundle:              bundle,
+		ProxyName:           proxyName,
+		ListenAddr:          listenAddr,
+		DevHTTP:             devHTTP,
+		TLSConfig:           tlsCfg,
+		AllowPrivateBackend: allowPriv,
+		PublisherPubKey:     pubKey,
+		Authenticator:       auth,
+		SignatureVerifier:   sigVer,
+		ReplayStore:         replayStore,
+		ResourceLoader:      resLoader,
+		TransportPool: transport.NewPool(transport.PoolConfig{
+			AllowPrivateInTests:    allowPriv,
+			CircuitBreakerFailures: rtCfg.CircuitBreakerFailures,
+			CircuitBreakerCooldown: cbCooldown,
+		}),
+		Observability:   obs,
+		SubjectSalt:     subjectSalt,
+		TrustedProxies:  trustedProxies,
+		DrainTimeout:    drainDur,
+		AdminListenAddr: adminAddr,
+		AdminTLSConfig:  adminTLSCfg,
+		AdminAuth:       adminAuth,
+	})
+	if err != nil {
+		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-PRX-0014", err.Error())
+	}
+
+	if jsonMode {
+		_ = writeJSON(stdout, map[string]any{
+			"command":      "proxy run",
+			"status":       "listening",
+			"listen":       srv.Addr(),
+			"admin_listen": srv.AdminAddr(),
+			"dev_http":     devHTTP,
+			"module":       bundle.ModuleName,
+		}, ExitOK)
+	} else {
+		fmt.Fprintf(stdout, "elenktis proxy listening on %s (dev_http=%v)\n", srv.Addr(), devHTTP)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := srv.Start(ctx); err != nil {
+		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-PRX-0015", err.Error())
+	}
+	return ExitOK
+}

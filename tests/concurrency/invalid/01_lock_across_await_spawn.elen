@@ -1,0 +1,18 @@
+// expect-error: ELEN-OWN-0008
+module fixtures.concurrency.invalid_lock_across_await_spawn
+
+import core.concurrency
+import core.time
+
+pub async fn main() -> Int {
+    let tg: TaskGroup = concurrency.task_group()
+    let mu: Mutex<Int> = concurrency.mutex(1)
+    let m1: Mutex<Int> = mu.clone()
+    let t: Task<()> = tg.spawn(|| -> () {
+        let g: Int = m1.lock()
+        await concurrency.sleep(time.duration_millis(1))
+        m1.set(g + 1)
+    })
+    await t
+    return 0
+}

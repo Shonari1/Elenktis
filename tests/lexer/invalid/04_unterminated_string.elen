@@ -1,0 +1,5 @@
+// FIXTURE: invalid
+// EXPECT_ERROR: ELEN-LEX-0004 unterminated string literal
+module fixtures.lexer.unterminated_string
+
+let bad = "never closed

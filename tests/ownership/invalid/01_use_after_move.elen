@@ -1,0 +1,12 @@
+// expect-error: ELEN-OWN-0001
+module fixtures.ownership.invalid_use_after_move
+
+fn take_list(xs: List<Int>) -> Int {
+    return xs.len()
+}
+
+pub fn bad_move() -> Int {
+    let nums: List<Int> = [1, 2, 3]
+    let a = take_list(nums)
+    return a + nums.len()
+}

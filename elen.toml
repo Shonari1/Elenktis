@@ -1,0 +1,11 @@
+[project]
+name = "elenktis"
+language = "1.0"
+
+[build]
+entry = "examples/hello/main.elen"
+output = "build/"
+
+[proxy]
+source = "examples/account-proxy/proxy.elen"
+artifact = "build/account.elrp"

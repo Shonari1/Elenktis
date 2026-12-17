@@ -1,0 +1,44 @@
+module fixtures.ownership.valid_ownership
+
+import core.logging
+
+pub type BufferHolder struct {
+    pub id: Int
+    pub data: String
+}
+
+fn consume_text(s: String) -> Int {
+    return s.len()
+}
+
+pub fn run_valid_ownership() -> Int {
+    var list: List<Int> = [10, 20]
+    if true {
+        let r1 = &list
+        let r2 = &list
+        let _sum = (*r1).len() + (*r2).len()
+    }
+    if true {
+        let m = &mut list
+        (*m).push(30)
+    }
+
+    let holder = BufferHolder { id: 1, data: "owned" }
+    let tag: Int = holder.id
+    let sz: Int = consume_text(holder.data)
+    return tag + sz + list.len()
+}
+
+pub async fn run_scoped_lock_and_cleanup(mx: Mutex<Int>) -> Int {
+    let resource_label: String = "session"
+    defer logging.info(resource_label)
+    if true {
+        let _locked = mx.lock()
+    }
+    let v = await helper_async()
+    return v + resource_label.len()
+}
+
+async fn helper_async() -> Int {
+    return 42
+}

@@ -1,0 +1,15 @@
+// expect-error: ELEN-PRX-0007
+module fixtures.proxy.invalid_duplicate_request_id
+
+backend B {
+    origin = "https://api.internal"
+    connect_timeout = 1s
+}
+
+proxy P {
+    listen = "0.0.0.0:8080"
+    use_backend = B
+    limits { max_body_bytes = 4KB }
+    request First { id = "dup.id.v1"; method = GET; path = "/a" }
+    request Second { id = "dup.id.v1"; method = POST; path = "/b" }
+}

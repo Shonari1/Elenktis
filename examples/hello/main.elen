@@ -1,0 +1,8 @@
+module hello
+
+import core.logging
+
+pub fn main() -> Int {
+    logging.info("hello from Elenktis 1.0")
+    return 0
+}

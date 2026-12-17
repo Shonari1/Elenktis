@@ -1,0 +1,64 @@
+module account_proxy
+
+import proxy
+import security.auth
+
+pub backend AccountService {
+    origin = "https://account.internal"
+    tls = required
+    connect_timeout = 2s
+    request_timeout = 10s
+    max_connections = 300
+    allow_redirects = false
+}
+
+pub proxy AccountProxy {
+    listen = "0.0.0.0:9000"
+    use_backend = AccountService
+
+    limits {
+        max_header_bytes = 16KB
+        max_body_bytes = 64KB
+        max_response_bytes = 256KB
+        max_concurrent_requests = 2000
+        max_tasks_per_request = 8
+        max_hook_fuel = 100000
+        max_hook_memory = 2MB
+        request_timeout = 10s
+        queue_capacity = 500
+    }
+
+    request UpdateProfile {
+        id = "account.update_profile.v1"
+        method = POST
+        path = "/v1/profile"
+        content_type = "application/json"
+
+        authentication = session
+        signature = required
+
+        body {
+            name: String where length(name) >= 1 && length(name) <= 80
+            phone: String?
+        }
+
+        unknown_fields = reject
+        duplicate_fields = reject
+
+        replay_protection {
+            enabled = true
+            nonce_required = true
+            max_age = 60s
+            clock_skew = 5s
+            store = distributed
+        }
+
+        authorize {
+            subject.id == resource.owner_id
+        }
+
+        forward_to = AccountService
+    }
+
+    hook after_schema_validation = validate_profile
+}

@@ -1,0 +1,103 @@
+/// Concurrency, channels, mutexes, RwLock, Shared/Weak, and timeout showcase.
+module async_demo
+
+import core.concurrency
+import core.logging
+import core.testing
+import core.time
+
+fn add_to_mutex(mu: Mutex<Int>, delta: Int) -> () {
+    let cur: Int = mu.lock()
+    mu.set(cur + delta)
+}
+
+async fn produce_sequence(ch: Channel<Int>, count: Int) -> Result<Int, Error> {
+    var i: Int = 1
+    while i <= count {
+        (await ch.send(i))?
+        i = i + 1
+    }
+    ch.close()
+    return Ok(count)
+}
+
+async fn slow_heartbeat() -> Int {
+    await concurrency.sleep(time.duration_millis(80))
+    return 99
+}
+
+/// Runs structured tasks, unbuffered/buffered channels, Mutex/RwLock scope guards, and Shared/Weak.
+pub async fn run_concurrency_pipeline() -> Result<Int, Error> {
+    // 1. Mutex protected across concurrent TaskGroup workers with scoped auto-unlock.
+    let total: Mutex<Int> = concurrency.mutex(0)
+    let tg: TaskGroup = concurrency.task_group()
+    let ch: Channel<Int> = concurrency.channel_buffered(4)
+    let m1: Mutex<Int> = total.clone()
+    let ch_tx: Channel<Int> = ch.clone()
+    let t1: Task<()> = tg.spawn(
+        || -> () {
+        add_to_mutex(m1, 10)
+        let s1: Result<(), Error> = await ch_tx.send(5)
+        let s2: Result<(), Error> = await ch_tx.send(7)
+        if s1.is_ok() && s2.is_ok() {
+            ch_tx.close()
+        }
+    },
+    )
+    let m2: Mutex<Int> = total.clone()
+    let t2: Task<()> = tg.spawn(
+        || -> () {
+        add_to_mutex(m2, 20)
+    },
+    )
+    await t1
+    await t2
+    tg.wait()?
+    var chan_sum: Int = 0
+    for v in ch {
+        chan_sum = chan_sum + v
+    }
+    // 2. Async function task + unbuffered channel rendezvous + for-in iteration.
+    let sync_ch: Channel<Int> = concurrency.channel()
+    let prod: Task<Result<Int, Error>> = spawn(produce_sequence(sync_ch.clone(), 3))
+    var seq_sum: Int = 0
+    for item in sync_ch {
+        seq_sum = seq_sum + item
+    }
+    let produced: Int = (await prod)?
+    // 3. RwLock + Shared/Weak memory coordination.
+    let cfg_lock: RwLock<Int> = concurrency.rwlock(10)
+    let read_val: Int = cfg_lock.rlock()
+    cfg_lock.runlock()
+    let sh: Shared<String> = concurrency.shared("elenktis")
+    let wk: Weak<String> = sh.downgrade()
+    let upgraded: Option<Shared<String>> = wk.upgrade()
+    var shared_bonus: Int = 0
+    if upgraded.is_some() {
+        let strong: Shared<String> = upgraded.unwrap()
+        shared_bonus = strong.get().len()
+    }
+    // 4. Timeout enforcement via with_timeout.
+    let slow: Task<Int> = spawn(slow_heartbeat())
+    let timed: Result<Int, Error> = await concurrency.with_timeout(slow, time.duration_millis(5))
+    var timeout_ok: Int = 0
+    if timed.is_err() {
+        timeout_ok = 1
+    }
+    let mutex_total: Int = total.lock()
+    return Ok(mutex_total + chan_sum + seq_sum + produced + read_val + shared_bonus + timeout_ok)
+}
+
+pub async fn main() -> Int {
+    let res: Result<Int, Error> = await run_concurrency_pipeline()
+    if res.is_ok() {
+        logging.info("async demo passed")
+        return 0
+    }
+    return 1
+}
+
+pub async fn test_async_concurrency() -> () {
+    let res: Result<Int, Error> = await run_concurrency_pipeline()
+    testing.assert_eq(res.unwrap_or(0), 70)
+}

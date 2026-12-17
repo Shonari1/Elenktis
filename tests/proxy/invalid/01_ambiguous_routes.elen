@@ -1,0 +1,15 @@
+// expect-error: ELEN-PRX-0010
+module fixtures.proxy.invalid_ambiguous_routes
+
+backend B {
+    origin = "https://api.internal"
+    connect_timeout = 1s
+}
+
+proxy P {
+    listen = "0.0.0.0:8080"
+    use_backend = B
+    limits { max_body_bytes = 4KB }
+    request R1 { id = "r1"; method = GET; path = "/users/{id}/settings" }
+    request R2 { id = "r2"; method = GET; path = "/users/team/{slug}" }
+}

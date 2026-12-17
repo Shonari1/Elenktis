@@ -1,0 +1,6 @@
+// expect-error: ELEN-TYP-0011
+module fixtures.types.invalid_string_index
+
+pub fn first_char(s: String) -> Char {
+    return s[0]
+}

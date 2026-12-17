@@ -1,0 +1,10 @@
+// expect-error: ELEN-TYP-0006
+module fixtures.types.invalid_ambiguous_generic
+
+fn pick_first<T>(a: T, b: T) -> T {
+    return a
+}
+
+pub fn run() -> Int {
+    return pick_first(10, "ten")
+}

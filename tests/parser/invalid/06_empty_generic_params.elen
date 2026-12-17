@@ -1,0 +1,7 @@
+// FIXTURE: invalid
+// EXPECT_ERROR: ELEN-PAR-0006 empty generic parameter list
+module fixtures.parser.empty_generics
+
+pub fn bad<>() -> Int {
+    return 0
+}

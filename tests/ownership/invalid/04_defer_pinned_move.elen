@@ -1,0 +1,14 @@
+// expect-error: ELEN-OWN-0011
+module fixtures.ownership.invalid_defer_move
+
+import core.logging
+
+fn consume(s: String) -> Int {
+    return s.len()
+}
+
+pub fn bad_defer_move() -> Int {
+    let s: String = "resource"
+    defer logging.info(s)
+    return consume(s)
+}

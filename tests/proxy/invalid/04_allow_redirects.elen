@@ -1,0 +1,8 @@
+// expect-error: ELEN-PRX-0003
+module fixtures.proxy.invalid_allow_redirects
+
+backend B {
+    origin = "https://api.internal"
+    connect_timeout = 1s
+    allow_redirects = true
+}

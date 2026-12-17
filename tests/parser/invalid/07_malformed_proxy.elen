@@ -1,0 +1,6 @@
+// FIXTURE: invalid
+// EXPECT_ERROR: ELEN-PAR-0007 malformed proxy declaration missing block
+module fixtures.parser.bad_proxy
+
+proxy BrokenProxy
+    listen = "0.0.0.0:9000"

@@ -1,0 +1,33 @@
+// FIXTURE: valid
+// COVERS: source_file, module_decl, import_decl, declaration, visibility, function_decl, parameter_list, parameter, generic_params, type_param, type_bound, type_decl, struct_decl, struct_field, enum_decl, enum_variant, const_decl, global_decl, type_expr, union_type, postfix_type, primary_type, type_list, qualified_name
+module fixtures.parser.declarations
+
+import core.result
+import security.auth as auth
+
+pub const API_VERSION: Int = 1
+let default_timeout: Duration = 5s
+var active_count: UInt = 0
+
+pub type AliasId = UUID
+
+pub type Boxed<T: Copy + Eq> struct {
+    pub value: T,
+    label: String?,
+}
+
+pub type Outcome<T, E> enum {
+    Ok(T),
+    Err(E),
+    Empty,
+    Detailed {
+        code: Int,
+        reason: String,
+    },
+}
+
+pub type MultiType = Int | String | [Bytes] | (Int, Bool)
+
+pub async fn fetch_user<T: Serializable>(id: UUID, extra: T,) -> Result<Boxed<Int>, Error> {
+    return Ok(Boxed { value: 42, label: null })
+}

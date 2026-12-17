@@ -1,0 +1,15 @@
+// FIXTURE: valid
+// COVERS: source_file, module_decl, import_decl, declaration, visibility
+module fixtures.lexer.comments_and_imports
+
+/// Documentation comment for canonical import forms.
+import core.result
+import network.http as http_client
+
+/* Block comments do not nest and are discarded by parser. */
+pub const GREETING: String = "hello" ;
+let default_port: Int = 8080
+var retry_limit: Int = (
+    1 +
+    2
+)

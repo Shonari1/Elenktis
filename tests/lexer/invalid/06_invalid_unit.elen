@@ -1,0 +1,6 @@
+// FIXTURE: invalid
+// EXPECT_ERROR: ELEN-LEX-0006 invalid duration or size unit suffix
+module fixtures.lexer.invalid_unit
+
+let bad_dur = 10yr
+let bad_size = 5TB

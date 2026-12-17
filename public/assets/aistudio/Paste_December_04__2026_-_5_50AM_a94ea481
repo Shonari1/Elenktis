@@ -1,0 +1,1589 @@
+# ELENKTIS
+# Complete Language and Request Proxy Specification
+**Specification version:** 1.0.0  
+**Document status:** Normative implementation contract  
+**Implementation language:** Go  
+**Source extension:** `.elen`  
+**Project manifest:** `elen.toml`  
+**Proxy artifact extension:** `.elrp`  
+**Bytecode extension:** `.elbc`
+
+---
+
+## 0. Purpose and binding decisions
+
+This document defines Elenktis completely enough for an engineering team or implementation agent to build it without inventing language syntax, compiler behavior, memory rules, concurrency semantics, proxy behavior or security requirements.
+
+The words **MUST**, **MUST NOT**, **SHOULD** and **MAY** are normative requirements.
+
+Elenktis is a general-purpose, statically typed programming language implemented in Go. It is designed for readable application programming and for creating programmable Request Proxies (RPs). Developers write ordinary custom programs in Elenktis and use its proxy, networking and security libraries to create proxies. It is not a configuration-only DSL.
+
+The design combines:
+- Rust-inspired memory safety, ownership, low-copy data handling and performance-conscious compilation.
+- Go-inspired concurrency, networking, cancellation and server engineering.
+- Python-inspired readability, low boilerplate, clear errors and approachable syntax.
+
+These are design goals, not claims that Elenktis has identical implementation or performance characteristics to those languages.
+
+### 0.1 Final architectural decisions
+
+| Area | Binding decision |
+|---|---|
+| Compiler implementation | Go |
+| Main runtime implementation | Go |
+| Language paradigm | General-purpose, statically and strongly typed |
+| Syntax | Braces, explicit declarations, readable expressions |
+| Type inference | Local inference; explicit public API types |
+| Memory | Ownership + borrowing + deterministic resource cleanup + bounded arenas |
+| Shared values | Immutable by default; explicit atomic/lock-protected shared state |
+| Garbage collection | No tracing GC in the language heap |
+| Concurrency | Async/await, structured tasks, channels, bounded scheduler |
+| Compiler output | Typed Elenktis bytecode |
+| Execution | Verified bytecode VM |
+| Proxy hook execution | Same VM in a restricted capability sandbox |
+| Networking | Standard library backed by Go networking primitives |
+| Proxy runtime | Go HTTP server/reverse-proxy runtime |
+| Frontend SDK | TypeScript/JavaScript Frontman SDK |
+| Proxy configuration | Written in Elenktis source, compiled to `.elrp` |
+| Native machine-code backend | Not part of the language 1.0 architecture |
+| Security | Mandatory server-side enforcement; fail closed |
+| Package format | Versioned archive with lockfile and checksums |
+
+The language 1.0 performance strategy is typed bytecode, efficient VM dispatch, low-copy buffers, request arenas, bounded concurrency, connection pooling and Go's compiled networking runtime. The specification does not promise that VM code will match Rust native-code performance. It requires benchmark evidence and optimization without changing language semantics.
+
+### 0.2 Product boundaries
+
+There are three separately testable products:
+
+1. **Elenktis Language Platform:** lexer, parser, type checker, ownership checker, compiler, bytecode verifier, VM, standard library, CLI, formatter, package manager and test runner.
+2. **Elenktis Request Proxy Platform:** listener, routing, blueprint registry, request normalization, authentication, signature verification, replay protection, schema validation, authorization, rate limiting, sandboxed hooks, backend transport and response handling.
+3. **Frontman:** frontend SDK and code generator. It constructs requests that conform to published proxy blueprints. It is never trusted as the security authority.
+
+### 0.3 Security invariants
+
+1. The RP independently validates every request.
+2. Frontman code may be inspected, modified or bypassed by a client.
+3. A valid signature is not proof of authorization.
+4. Authentication does not imply permission to access every object or property.
+5. Custom Elenktis hooks cannot skip or disable mandatory checks.
+6. A client cannot choose an arbitrary backend URL, hostname, IP or port.
+7. No permanent signing secret is embedded in browser code.
+8. No request reaches a backend before mandatory enforcement completes.
+9. Limits apply to source parsing, compilation, VM execution, requests, bodies, tasks, queues, connections and responses.
+10. Security-critical failures reject the request.
+11. Proxy artifacts are versioned, integrity checked and verified before activation.
+12. Logs never contain passwords, private keys, bearer tokens, cookies, full signatures or secret values.
+
+---
+
+# 1. Elenktis language syntax
+
+## 1.1 Source file rules
+
+- Source encoding is UTF-8.
+- Each source file has exactly one `module` declaration as its first non-comment declaration.
+- File extension is `.elen`.
+- Newlines terminate simple statements unless the statement is continued inside delimiters or after an operator.
+- Semicolons are accepted as optional statement terminators but are not required.
+- Blocks use `{` and `}`. Indentation is not syntactically significant.
+- Identifiers are Unicode-aware but public package and exported API identifiers SHOULD use ASCII letters, digits and underscores.
+- Identifiers are case-sensitive.
+- Names use `snake_case` for variables/functions and `PascalCase` for types.
+- Comments: `//` line comments and `/* ... */` block comments. Block comments do not nest.
+- Documentation comments begin with `///`.
+
+## 1.2 Canonical example
+
+```elenktis
+module account
+
+import core.result
+import network.http
+import security.auth
+
+pub type Account struct {
+    id: UUID
+    name: String
+    email: String
+}
+
+pub async fn get_account(user: User) -> Result<Account, Error> {
+    let account = await database.find_account(user.id)
+    return Ok(account)
+}
+```
+
+## 1.3 Formal grammar
+
+The grammar below is the normative syntax for language 1.0. It is expressed in EBNF. Lexical tokens such as identifiers and string literals are defined in section 1.4.
+
+```ebnf
+source_file       = module_decl, { import_decl }, { declaration } ;
+module_decl       = "module", qualified_name ;
+import_decl       = "import", qualified_name, [ "as", identifier ] ;
+
+declaration       = visibility, ( function_decl | type_decl | const_decl
+                    | global_decl | backend_decl | proxy_decl ) ;
+visibility        = [ "pub" ] ;
+
+function_decl     = [ "async" ], "fn", identifier, [ generic_params ],
+                    "(", [ parameter_list ], ")", [ "->", type_expr ],
+                    block ;
+parameter_list    = parameter, { ",", parameter }, [ "," ] ;
+parameter         = identifier, ":", type_expr ;
+generic_params    = "<", type_param, { ",", type_param }, ">" ;
+type_param        = identifier, [ ":", type_bound, { "+", type_bound } ] ;
+type_bound        = qualified_name ;
+
+type_decl         = "type", identifier, [ generic_params ],
+                    ( struct_decl | enum_decl | "=", type_expr ) ;
+struct_decl       = "struct", "{", { struct_field }, "}" ;
+struct_field      = [ "pub" ], identifier, ":", type_expr, [ "," ] ;
+enum_decl         = "enum", "{", enum_variant, { ",", enum_variant }, [ "," ] ;
+enum_variant      = identifier, [ "(", [ type_list ], ")" ]
+                    | identifier, "{", { struct_field }, "}" ;
+
+const_decl        = "const", identifier, ":", type_expr, "=", expression ;
+global_decl       = "let", identifier, ":", type_expr, "=", expression
+                    | "var", identifier, ":", type_expr, "=", expression ;
+
+block             = "{", { statement }, "}" ;
+statement         = let_stmt | var_stmt | assignment | expression_stmt
+                    | return_stmt | if_stmt | for_stmt | while_stmt
+                    | match_stmt | break_stmt | continue_stmt
+                    | defer_stmt ;
+let_stmt          = "let", identifier, [ ":", type_expr ], "=", expression ;
+var_stmt          = "var", identifier, [ ":", type_expr ], "=", expression ;
+assignment        = expression, assignment_op, expression ;
+assignment_op     = "=" | "+=" | "-=" | "*=" | "/=" | "%=" ;
+expression_stmt   = expression ;
+return_stmt       = "return", [ expression ] ;
+if_stmt           = "if", expression, block, [ "else", ( block | if_stmt ) ] ;
+while_stmt        = "while", expression, block ;
+for_stmt          = "for", identifier, "in", expression, block ;
+match_stmt        = "match", expression, "{", { match_arm }, "}" ;
+match_arm         = pattern, [ "if", expression ], "=>", ( expression | block ), [ "," ] ;
+pattern           = "_" | literal | identifier | qualified_name
+                    | pattern, "|", pattern ;
+break_stmt        = "break" ;
+continue_stmt     = "continue" ;
+defer_stmt        = "defer", expression ;
+
+expression       = logical_or ;
+logical_or        = logical_and, { "||", logical_and } ;
+logical_and       = equality, { "&&", equality } ;
+equality          = comparison, { ( "==" | "!=" ), comparison } ;
+comparison        = additive, { ( "<" | "<=" | ">" | ">=" ), additive } ;
+additive          = multiplicative, { ( "+" | "-" ), multiplicative } ;
+multiplicative    = unary, { ( "*" | "/" | "%" ), unary } ;
+unary             = [ "!" | "-" | "+" | "&" | "&mut" | "*" ], postfix ;
+postfix           = primary, { call_suffix | member_suffix | index_suffix | try_suffix } ;
+call_suffix       = "(", [ argument_list ], ")" ;
+argument_list     = expression, { ",", expression }, [ "," ] ;
+member_suffix     = ".", identifier ;
+index_suffix      = "[", expression, "]" ;
+try_suffix        = "?" ;
+primary           = literal | identifier | qualified_name | "(" expression ")"
+                    | array_literal | map_literal | struct_literal
+                    | lambda_expr | await_expr | match_expr ;
+array_literal     = "[", [ argument_list ], "]" ;
+map_literal       = "{", [ map_entry, { ",", map_entry }, [ "," ] ], "}" ;
+map_entry         = expression, ":", expression ;
+struct_literal    = qualified_name, "{", [ field_init, { ",", field_init }, [ "," ] ], "}" ;
+field_init        = identifier, ":", expression ;
+lambda_expr       = "|", [ parameter_list ], "|", [ "->", type_expr ], block ;
+await_expr        = "await", expression ;
+match_expr        = "match", expression, "{", { match_arm }, "}" ;
+
+type_expr         = union_type ;
+union_type        = postfix_type, { "|" , postfix_type } ;
+postfix_type      = primary_type, [ "?" ] ;
+primary_type      = qualified_name, [ "<", type_list, ">" ]
+                    | "[", type_expr, "]"
+                    | "(", [ type_list ], ")" ;
+type_list         = type_expr, { ",", type_expr } ;
+qualified_name    = identifier, { ".", identifier } ;
+
+backend_decl      = "backend", identifier, "{", { backend_property }, "}" ;
+backend_property  = identifier, "=", expression ;
+proxy_decl        = "proxy", identifier, "{", { proxy_member }, "}" ;
+proxy_member      = proxy_property | limits_decl | request_decl | hook_decl ;
+proxy_property   = identifier, "=", expression ;
+limits_decl       = "limits", "{", { identifier, "=", expression }, "}" ;
+request_decl      = "request", identifier, "{", { request_member }, "}" ;
+request_member    = request_property | body_schema | query_schema
+                    | header_schema | authorization_decl | replay_decl ;
+request_property  = identifier, "=", expression ;
+body_schema       = "body", "{", { schema_field }, "}" ;
+query_schema      = "query", "{", { schema_field }, "}" ;
+header_schema     = "headers", "{", { schema_field }, "}" ;
+schema_field      = identifier, ":", type_expr, [ schema_constraint ], [ "," ] ;
+schema_constraint = "where", expression ;
+authorization_decl= "authorize", block ;
+replay_decl       = "replay_protection", "{", { identifier, "=", expression }, "}" ;
+hook_decl         = "hook", identifier, "=", expression ;
+```
+
+The parser MUST reject any construct not in this grammar. The grammar may be expanded only by a language-version change and matching conformance tests.
+
+## 1.4 Lexical rules
+
+- Identifier: `[A-Za-z_][A-Za-z0-9_]*` for version 1.0 source identifiers. Unicode may appear in string data, not identifiers.
+- Integer: decimal, hexadecimal `0x`, binary `0b`; underscores allowed between digits only.
+- Float: decimal with fractional and/or exponent part. NaN and infinity are not numeric literals.
+- String: double-quoted UTF-8 with `\\`, `\"`, `\n`, `\r`, `\t`, `\u{HEX}` escapes.
+- Byte literal: `b"..."`.
+- Boolean literals: `true`, `false`.
+- Null/absence: `null`, valid only for nullable/optional types.
+- Duration literals: integer followed by `ns`, `us`, `ms`, `s`, `m`, `h`.
+- Size literals: integer followed by `B`, `KB`, `MB`, `GB`, `KiB`, `MiB`, `GiB`. Decimal units use base 1000; binary units use base 1024.
+- Comments are discarded by the parser but retained in source maps for formatter/documentation tooling.
+
+## 1.5 Operator precedence
+
+Highest to lowest:
+1. Function call, member access, index, `?`.
+2. Unary `!`, `-`, `+`, borrow `&`, mutable borrow `&mut`, dereference `*`, `await`.
+3. `*`, `/`, `%`.
+4. `+`, `-`.
+5. `<`, `<=`, `>`, `>=`.
+6. `==`, `!=`.
+7. `&&`.
+8. `||`.
+
+All binary operators are left-associative. Assignment is a statement, not an expression. Comparisons do not chain: `a < b < c` is a compile error. Parentheses are required for mixed intent.
+
+## 1.6 Built-in declarations and visibility
+
+- Top-level functions, types, constants, globals, backends and proxies are private unless prefixed with `pub`.
+- Struct fields are private unless prefixed with `pub`.
+- A module may access its own private declarations.
+- Other modules may access only exported declarations.
+- No implicit public export.
+- No function overloading in language 1.0.
+- No implicit constructor; struct literals name every required field.
+- Missing fields are compile errors unless the field type is optional and the declaration explicitly supplies `null`.
+
+---
+
+# 2. Type system and language semantics
+
+## 2.1 Type system
+
+Elenktis uses static, nominal typing for user-defined types and structural rules for function/interface compatibility. No implicit conversion is allowed except safe widening of integer literals during compile-time inference.
+
+Built-in types:
+
+| Category | Types |
+|---|---|
+| Boolean | `Bool` |
+| Signed integers | `I8`, `I16`, `I32`, `I64`, `Int` |
+| Unsigned integers | `U8`, `U16`, `U32`, `U64`, `UInt` |
+| Floating point | `F32`, `F64` |
+| Text/data | `String`, `Char`, `Bytes` |
+| Collections | `Array<T>`, `List<T>`, `Map<K,V>`, `Set<T>` |
+| Result types | `Option<T>`, `Result<T,E>` |
+| Time | `Duration`, `Timestamp` |
+| Identity/network | `UUID`, `IPAddress`, `URL` |
+| Concurrency | `Task<T>`, `Channel<T>`, `Mutex<T>`, `RwLock<T>` |
+| Functions | `fn(A, B) -> C` |
+
+`Int` is signed 64-bit and `UInt` is unsigned 64-bit. Integer overflow in checked arithmetic returns a defined overflow error or traps in a checked context; it never silently wraps. Wrapping arithmetic uses explicit methods such as `wrapping_add`.
+
+## 2.2 Optional and Result
+
+- `T?` is syntax sugar for `Option<T>`.
+- `T?` means a value may be absent; it is not a nullable pointer.
+- `Result<T,E>` is either `Ok(T)` or `Err(E)`.
+- `?` propagates an error only from a function returning a compatible `Result` or `Option`.
+- A function must not silently discard an error.
+- `unwrap()` is available only as an explicit panic-producing operation and is prohibited in proxy hooks by default.
+
+## 2.3 Type inference
+
+- Infer local `let` and `var` types from initializers.
+- Empty arrays/maps require an explicit type.
+- Public function parameters and return types must be explicit.
+- Public struct fields must have explicit types.
+- Generic type arguments may be inferred only when exactly one solution exists.
+- Ambiguous inference is a compile error with a diagnostic showing the competing types.
+
+## 2.4 Structs, enums and interfaces
+
+Structs are nominal records. Enums are tagged unions. Pattern matching on an enum must be exhaustive unless a wildcard arm is present. Interfaces define method contracts. Implementations are explicit through `impl Type { ... }` and `impl Interface for Type { ... }`.
+
+## 2.5 Generics
+
+Generics are statically checked. Type parameters may declare interface bounds. Version 1.0 uses monomorphization for generic functions and types. The compiler caches each concrete instantiation and enforces a configurable instantiation-depth limit to prevent compile-time explosion.
+
+## 2.6 Strings and bytes
+
+`String` is valid UTF-8. Indexing a String by integer is prohibited because byte and character indexing differ. Use `substring`, `chars()` or `bytes()`. `Bytes` is arbitrary binary data. Conversion from Bytes to String must validate UTF-8 or return an error.
+
+## 2.7 Collections
+
+- Arrays have fixed length.
+- Lists are growable.
+- Maps use hashable keys.
+- Sets contain unique hashable values.
+- Collection iteration order is deterministic for arrays/lists; maps/sets do not promise insertion order unless `OrderedMap`/`OrderedSet` is used.
+- All indexing is bounds checked.
+- Mutating a collection while iterating it is rejected unless using an explicit mutable iterator API.
+
+## 2.8 Equality and comparison
+
+- Equality is defined only for types that implement the equality contract.
+- Floating-point NaN comparisons follow IEEE rules.
+- Security-sensitive comparisons use `crypto.constant_time_equal`, not ordinary equality.
+- No implicit comparison between unrelated nominal types.
+
+---
+
+# 3. Memory ownership and resource management
+
+## 3.1 Chosen memory model
+
+Elenktis 1.0 uses **ownership, borrowing, deterministic cleanup and scoped arenas**. It does not use a tracing garbage collector for Elenktis-managed objects.
+
+The VM is implemented in Go, so Go's own internal allocations are still managed by Go's garbage collector. This distinction must be documented: the Elenktis language memory model controls Elenktis values and resources, while Go manages the implementation process's internal memory.
+
+## 3.2 Ownership rules
+
+1. Every owned non-copy value has one owner.
+2. Assigning an owned value to another binding moves it unless the type is explicitly `Copy`.
+3. After a move, the source binding is invalid.
+4. Primitive scalar types and small immutable value types implement `Copy`.
+5. A borrow does not transfer ownership.
+6. Multiple immutable borrows may coexist.
+7. Only one mutable borrow may exist at a time.
+8. Mutable and immutable borrows may not overlap.
+9. A borrow cannot outlive its owner.
+10. A value cannot be moved or destroyed while borrowed.
+11. An async task may capture only owned or safely shared values; ordinary stack borrows cannot cross suspension points.
+12. A returned reference must be tied to an input or static lifetime that the compiler can prove.
+13. If lifetime safety cannot be proven, compilation fails. There is no unsafe escape hatch in language 1.0.
+
+## 3.3 Shared values
+
+`Shared<T>` is reference-counted and may be shared across tasks only when `T` is immutable or protected by a synchronization primitive. `Weak<T>` breaks reference cycles. Reference counts use atomic operations. Shared values are destroyed when the final strong reference is released.
+
+Mutable shared state requires `Mutex<T>`, `RwLock<T>` or atomics. The compiler rejects unsynchronized shared mutation.
+
+## 3.4 Arenas
+
+`Arena` is a scoped allocation region. The runtime provides:
+- `RequestArena`: created for one RP request.
+- `TaskArena`: created for one task group.
+- `BuildArena`: used by compiler phases.
+
+A request arena is bounded by the proxy's `max_request_memory`. Values allocated in it cannot escape into globals, caches, background tasks, long-lived responses or other requests. To retain data, the developer must call an explicit owned-copy/promote function. The compiler checks arena lifetime; the runtime checks arena identity and invalid use.
+
+At request completion, success, rejection, timeout, cancellation or panic, the arena is released.
+
+## 3.5 Deterministic cleanup
+
+`defer` registers cleanup in last-in-first-out order. Cleanup executes on normal return, error propagation, cancellation and panic unwinding. Cleanup must be bounded and must not block indefinitely. A cleanup panic is captured and recorded; it does not replace the original error or crash unrelated requests.
+
+External resources such as files, sockets, locks and response bodies implement a `Close` contract and should be used with scoped cleanup.
+
+## 3.6 Memory diagnostics
+
+The compiler reports use-after-move, dangling borrow, conflicting borrow, invalid arena escape and unsafe task capture. The VM tracks arena quota, object quota, stack quota and retained shared object counts. Debug builds may enable allocation tracing; production builds may disable detailed tracing but must retain hard quotas.
+
+---
+
+# 4. Concurrency and task model
+
+## 4.1 Language constructs
+
+- `async fn` declares an asynchronous function.
+- `await` suspends the current task until a task result is ready.
+- `spawn` starts a child task inside the current task group.
+- `Channel<T>` transfers values between tasks.
+- `select` waits on multiple channel/timer operations.
+- `Mutex<T>`, `RwLock<T>` and atomic primitives provide explicit shared-state synchronization.
+- `TaskGroup` scopes child tasks and cancellation.
+
+Example:
+
+```elenktis
+async fn load_profile(id: UUID) -> Result<Profile, Error> {
+    let profile_task = spawn database.get_profile(id)
+    let settings_task = spawn database.get_settings(id)
+
+    let profile = await profile_task
+    let settings = await settings_task
+
+    return Ok(Profile.with_settings(profile, settings))
+}
+```
+
+## 4.2 Semantics
+
+- Every spawned task belongs to the current task group.
+- Parent cancellation propagates to children.
+- A task group waits for all children before it exits.
+- If a child fails, the group cancels remaining children and returns the first failure according to deterministic completion/error rules.
+- Detached tasks are not supported in proxy hooks.
+- Channel capacity must be explicit; zero means unbuffered.
+- Channel send/receive is cancellation-aware.
+- Closing a channel is idempotent. Sending after close returns `ChannelClosed`.
+- `select` must be cancellation-aware and must not busy-loop.
+- Locks must not be held across `await`; the compiler rejects this.
+- Tasks must have a deadline or inherit one from their parent context.
+- Task count, queue size and channel capacity are bounded.
+- Scheduler fairness is cooperative: VM tasks yield at await points, channel operations, explicit `yield()` and instruction-fuel intervals.
+
+## 4.3 Runtime scheduler
+
+The Go runtime uses a bounded worker scheduler. It must not create one unbounded goroutine per untrusted request. The scheduler has:
+- Global worker ceiling.
+- Per-proxy worker ceiling.
+- Per-request task ceiling.
+- Bounded ready queue.
+- Cancellation queue.
+- Task completion registry.
+- Deadline wheel/timer manager.
+- Panic boundary per task.
+
+When capacity is exhausted, admission returns a resource-limit error or applies the configured bounded queue policy. There is no unbounded queue mode.
+
+---
+
+# 5. Compiler and bytecode
+
+## 5.1 Compiler stages
+
+The compiler pipeline is fixed:
+
+1. Source loader and project manifest reader.
+2. Lexer.
+3. Parser.
+4. AST construction.
+5. Module/import resolver.
+6. Name and symbol resolver.
+7. Type checker.
+8. Ownership/borrow checker.
+9. Semantic validation.
+10. High-level IR generation.
+11. Mid-level IR lowering.
+12. Optimization.
+13. Bytecode generation.
+14. Bytecode verification.
+15. Artifact serialization.
+
+Each stage has typed input/output structures. A stage returns structured diagnostics; it must not panic for user source errors.
+
+## 5.2 Lexer
+
+Track byte offsets and line/column positions. Reject invalid UTF-8, malformed numbers, unterminated strings/comments and invalid escapes. Apply configurable source size, token count and nesting limits. Fuzz the lexer.
+
+## 5.3 Parser
+
+Use a Pratt expression parser and recursive-descent declaration/statement parser. Preserve source spans on every AST node. Recover from syntax errors at statement/declaration boundaries. Never execute code during parsing. Fuzz malformed input and enforce maximum nesting depth.
+
+## 5.4 AST
+
+Use explicit typed node structures for every declaration, statement, expression and type. Do not represent the main AST as generic maps. AST nodes carry source spans and stable node kinds.
+
+## 5.5 Semantic analysis
+
+Reject undefined symbols, duplicate names, invalid imports, visibility violations, type mismatches, invalid returns, non-exhaustive matches, invalid ownership, invalid async captures, invalid proxy declarations and invalid capability use.
+
+## 5.6 Intermediate representation
+
+HIR retains source-level structure and types. MIR represents explicit control flow, value moves, borrows, arena lifetimes, task suspension points, calls, errors and cleanup. Every IR pass has preconditions, postconditions and verifier tests.
+
+## 5.7 Bytecode
+
+The bytecode is typed and versioned. Define instruction families:
+- Constants and local loads/stores.
+- Move/copy/borrow operations.
+- Arithmetic and comparisons.
+- Branches and jumps.
+- Function calls and returns.
+- Struct/enum construction and field access.
+- Collection operations.
+- Error/Option/Result operations.
+- Task creation, await and cancellation checks.
+- Channel operations.
+- Host capability calls.
+- Arena allocation/release.
+- Defer registration and cleanup.
+- Return/trap.
+
+The exact opcode numeric assignments are defined in a checked-in `bytecode/opcodes.go` table and frozen per bytecode version. Never reuse an opcode number with a different meaning in the same version.
+
+## 5.8 Bytecode verifier
+
+Before execution, verify:
+- Artifact header and version.
+- Section bounds and lengths.
+- Constant pool references.
+- Function indices and signatures.
+- Instruction boundaries and jump targets.
+- Stack/register types at every control-flow merge.
+- Local variable initialization.
+- Return type correctness.
+- Valid task suspension states.
+- Valid host capability indices.
+- Maximum stack and frame sizes.
+- No invalid memory or arena operation.
+- No branch into the middle of an instruction.
+
+Malformed bytecode is rejected before it executes.
+
+## 5.9 VM
+
+The VM uses typed stack frames and bounded operand storage. It supports:
+- Function calls.
+- Typed local values.
+- Structured errors.
+- Async suspension/resumption.
+- Task scheduling.
+- Fuel metering.
+- Stack and memory quotas.
+- Cancellation checks.
+- Host function capability checks.
+- Panic isolation.
+- Debug source maps.
+
+The VM must not expose Go pointers or arbitrary Go reflection to Elenktis code.
+
+## 5.10 Artifact format
+
+`.elbc` and `.elrp` use a versioned binary container:
+- Magic bytes.
+- Format version.
+- Language version.
+- Compiler build identifier.
+- Target VM version.
+- Section directory with bounded offsets/lengths.
+- Module metadata.
+- Type/function tables.
+- Bytecode section.
+- Constant pool.
+- Import table.
+- Debug/source map section.
+- Proxy manifest section for `.elrp`.
+- SHA-256 digest.
+- Optional trusted publisher signature.
+
+Reject duplicate sections, overlapping ranges, integer overflow, unknown required sections and invalid digests. Artifacts do not contain plaintext secrets.
+
+---
+
+# 6. Standard library
+
+## 6.1 Core packages
+
+`core`, `core.collections`, `core.result`, `core.string`, `core.bytes`, `core.math`, `core.time`, `core.uuid`, `core.encoding`, `core.testing`, `core.logging`.
+
+Required APIs include:
+- `Option`, `Result`, `Error`.
+- String formatting, Unicode iteration and UTF-8 validation.
+- Byte buffer and bounded reader/writer.
+- Array, List, Map, Set and iterators.
+- Duration and Timestamp.
+- UUID parsing/generation.
+- JSON encode/decode with strict mode.
+- Base64 and hex.
+- Structured logging with redaction.
+- Assertions and test fixtures.
+
+## 6.2 System packages
+
+`system.env`, `system.fs`, `system.process`, `system.signal`, `system.metrics`.
+
+All filesystem/process access requires a capability in sandboxed execution. Proxy hooks receive no filesystem or process capability by default.
+
+## 6.3 Networking packages
+
+`network.http`, `network.tcp`, `network.tls`, `network.dns`, `network.url`, `network.websocket`.
+
+Provide typed HTTP request/response objects, streaming bodies, cancellation, timeouts, TLS verification, connection pools and bounded reads. Proxy hooks do not receive unrestricted outbound networking capability.
+
+## 6.4 Security packages
+
+`security.hash`, `security.signature`, `security.random`, `security.key`, `security.auth`, `security.policy`, `security.message`.
+
+Use vetted cryptographic implementations and standards. Never invent cryptographic algorithms. Use cryptographically secure random sources. Private key material is represented by opaque key handles and is not serializable into source or artifacts.
+
+---
+
+# 7. Request Proxy platform
+
+## 7.1 Definition
+
+A Request Proxy is a server-side enforcement gateway between frontend clients and registered backend services. It receives requests, resolves a compiled request blueprint, validates all mandatory conditions and forwards only approved requests to a configured backend.
+
+The RP is not the business backend and must not replace backend business invariants or database authorization.
+
+## 7.2 Runtime components
+
+Implement separate packages for:
+1. Listener/TLS.
+2. HTTP normalization.
+3. Route matcher.
+4. Admission controller.
+5. Blueprint registry.
+6. Authentication adapters.
+7. Signature verifier.
+8. Replay store.
+9. Schema validator.
+10. Authorization engine.
+11. Rate/concurrency limiter.
+12. Hook VM sandbox.
+13. Backend registry.
+14. Transport/connection pool.
+15. Response validator.
+16. Error mapper.
+17. Audit and metrics.
+18. Artifact loader and policy lifecycle.
+19. Health/readiness.
+20. Graceful shutdown.
+
+## 7.3 Elenktis proxy syntax
+
+This is the canonical syntax for proxy declarations:
+
+```elenktis
+module account_proxy
+
+import proxy
+import security.auth
+
+backend AccountService {
+    origin = "https://account.internal"
+    tls = required
+    connect_timeout = 2s
+    request_timeout = 10s
+    max_connections = 300
+    allow_redirects = false
+}
+
+proxy AccountProxy {
+    listen = "0.0.0.0:9000"
+    use_backend = AccountService
+
+    limits {
+        max_header_bytes = 16KB
+        max_body_bytes = 64KB
+        max_response_bytes = 256KB
+        max_concurrent_requests = 2000
+        max_tasks_per_request = 8
+        max_hook_fuel = 100000
+        max_hook_memory = 2MB
+        request_timeout = 10s
+        queue_capacity = 500
+    }
+
+    request UpdateProfile {
+        id = "account.update_profile.v1"
+        method = POST
+        path = "/v1/profile"
+        content_type = "application/json"
+
+        authentication = session
+        signature = required
+
+        body {
+            name: String where length(name) >= 1 && length(name) <= 80
+            phone: String?
+        }
+
+        unknown_fields = reject
+        duplicate_fields = reject
+
+        replay_protection {
+            enabled = true
+            nonce_required = true
+            max_age = 60s
+            clock_skew = 5s
+            store = distributed
+        }
+
+        authorize {
+            subject.id == resource.owner_id
+        }
+
+        forward_to = AccountService
+    }
+
+    hook after_schema_validation = validate_profile
+}
+```
+
+## 7.4 Proxy declaration semantics
+
+- `backend` creates a named destination definition.
+- `proxy` creates a proxy instance.
+- `request` creates a unique request blueprint.
+- `id` is globally unique within a proxy and versioned.
+- `method` is one of the supported HTTP methods.
+- `path` is a canonical route pattern.
+- `authentication` selects a configured authentication profile.
+- `signature` is `required` or `disabled`; production policy may prohibit disabled signatures.
+- `body`, `query` and `headers` define strict schemas.
+- `unknown_fields` defaults to `reject`.
+- `duplicate_fields` defaults to `reject`.
+- `replay_protection` defines nonce/timestamp behavior.
+- `authorize` is a restricted typed policy expression.
+- `forward_to` must reference a statically registered backend.
+- `hook` references a typed Elenktis function with a permitted signature.
+- Missing security properties receive secure defaults or compile errors; they are never silently treated as permissive.
+
+## 7.5 Route matching
+
+Route patterns support:
+- Literal segments: `/v1/profile`.
+- Named parameters: `/v1/users/{user_id}`.
+- A final wildcard only when explicitly declared: `/v1/files/{path...}`.
+
+Reject ambiguous route sets at compile time. Match method and canonical path together. Normalize the path once and use the same canonical value for route lookup, signature verification and backend mapping.
+
+## 7.6 HTTP normalization
+
+- Reject invalid request lines and malformed headers.
+- Enforce header count and byte limits before body reads.
+- Reject conflicting Content-Length and Transfer-Encoding.
+- Reject ambiguous duplicate security headers.
+- Reject invalid control characters.
+- Canonicalize path segments once.
+- Reject encoded traversal, dot-segment ambiguity and invalid separators.
+- Define duplicate query parameter policy per blueprint.
+- Strip hop-by-hop headers.
+- Strip untrusted identity and forwarded headers; recreate trusted forwarding metadata.
+- Prevent HTTP request smuggling by enforcing one framing interpretation.
+- Apply body read deadlines and strict compressed/decompressed size limits.
+- Reject unsupported transfer/content encodings.
+
+## 7.7 Exact schema validation
+
+Schema types include:
+- String with length and pattern.
+- Integer with minimum/maximum.
+- Float with finite-value requirement and range.
+- Boolean.
+- UUID.
+- Timestamp.
+- Enum.
+- Optional.
+- Array with item type and length limits.
+- Object with required/optional fields and depth limits.
+- Bounded bytes.
+
+JSON rules:
+- Reject duplicate object keys.
+- Reject unknown fields by default.
+- Reject type coercion.
+- Reject invalid UTF-8.
+- Enforce maximum nesting depth.
+- Enforce maximum object fields and array items.
+- Enforce encoded and decoded body size.
+- Reject non-finite numbers.
+- Use one parser/canonical representation for validation and downstream forwarding to avoid parser differentials.
+
+## 7.8 Authentication
+
+Authentication profiles are configured by trusted operators and referenced by proxy blueprints. Version 1 supports:
+- OIDC/JWT verification using trusted issuer configuration and JWKS.
+- Token introspection through a configured trusted identity provider.
+- Mutual TLS identity for service-to-service traffic.
+- Session-bound proof-of-possession keys.
+
+The resulting immutable identity context contains issuer, subject, audience, issued-at, expiry, session ID, scopes/roles and validated claims. Never derive the authenticated subject from an ordinary body field or untrusted header.
+
+JWT verification must enforce an algorithm allowlist, issuer, audience, expiry, not-before, key ID and key rotation. Reject `none` and algorithm confusion.
+
+## 7.9 Authorization
+
+The policy engine supports:
+- Route-level permission.
+- Role and scope checks.
+- Tenant checks.
+- Object ownership.
+- Property-level permission.
+- Attribute-based conditions.
+
+Policy expressions are typed, pure and deterministic. They cannot perform I/O, access the filesystem, make network requests or call arbitrary functions. Missing attributes, type mismatch and evaluation errors deny access. Backend business logic must still enforce its own critical invariants.
+
+## 7.10 Request signatures
+
+Use RFC 9421 HTTP Message Signatures as the signature framework. Define one Elenktis signature profile and version it.
+
+Required covered components:
+- Method.
+- Authority.
+- Canonical target URI.
+- Content digest for non-empty bodies.
+- Content type.
+- Blueprint ID/version.
+- Request nonce/ID.
+- Creation time and expiry.
+- Any header that changes security-relevant interpretation.
+
+Verifier steps:
+1. Parse the signature using strict limits.
+2. Resolve key ID from trusted session/key registry.
+3. Check algorithm against server allowlist.
+4. Confirm key is bound to current identity/session.
+5. Confirm every required component is covered.
+6. Reconstruct the canonical message using the RP's normalized request.
+7. Verify content digest.
+8. Verify signature.
+9. Validate creation and expiry timestamps.
+10. Validate audience and blueprint version.
+11. Atomically consume nonce.
+12. Return a verified-signature result that cannot be constructed by user code.
+
+Frontman uses WebCrypto to generate a session-specific asymmetric key pair after authentication, registers the public key through an authenticated challenge, and signs each request. Prefer non-exportable private keys. Browser key possession does not protect against malicious same-origin script; enforce CSP and secure session handling. Never place a permanent server secret in the SDK.
+
+## 7.11 Replay prevention
+
+Nonce store interface:
+
+```text
+put_if_absent(key, value, ttl) -> INSERTED | EXISTS | STORE_ERROR
+```
+
+Algorithm:
+
+```text
+function consume_nonce(proxy_id, key_id, nonce, expiry):
+    validate_nonce_format_and_length(nonce)
+    storage_key = SHA256(proxy_id || key_id || nonce)
+    ttl = expiry - now + allowed_clock_skew
+
+    result = nonce_store.put_if_absent(storage_key, "used", ttl)
+
+    if result == INSERTED:
+        return ACCEPT
+    if result == EXISTS:
+        return REPLAY
+    return STORE_UNAVAILABLE
+```
+
+For distributed proxy deployments, use a shared atomic store. If distributed replay protection is required and the store is unavailable, reject the request. Do not silently fall back to per-process memory. Idempotency keys are separate from signature nonces and are bound to subject, route, key and body digest.
+
+## 7.12 Rate limits and admission control
+
+Apply token-bucket limits at global, proxy, route, subject, tenant and source-IP levels. IP limits are supplementary, not a replacement for authenticated identity limits.
+
+Also enforce:
+- In-flight request ceiling.
+- Body/response byte ceiling.
+- Per-request task ceiling.
+- Hook fuel and memory.
+- Backend connection ceiling.
+- Queue capacity.
+- Request deadline.
+- Authentication/signature verification concurrency.
+
+On capacity exhaustion, return a controlled `429` or `503` according to the limit type. Never create an unbounded queue.
+
+## 7.13 Custom hooks
+
+Hooks are ordinary Elenktis functions, but execute in a restricted VM context.
+
+Allowed stages:
+- `after_authentication`
+- `after_schema_validation`
+- `before_forward`
+- `after_response`
+
+No hook may run before the mandatory request normalization and admission checks. The `after_authentication` hook cannot change authenticated identity. The `after_schema_validation` hook cannot change the validated schema result. The `before_forward` hook cannot change backend authority or disable authorization. The `after_response` hook cannot access private backend credentials.
+
+Hook signature examples:
+
+```elenktis
+fn validate_profile(ctx: HookContext, input: ValidatedBody) -> Result<HookDecision, Error>
+```
+
+Hook capabilities are explicitly declared and granted by the proxy artifact. Default capabilities are none. Hooks have instruction fuel, memory, stack, task, output and deadline limits. No arbitrary filesystem, process, unrestricted network, raw socket, secret-key or cross-proxy memory access. Panic and quota exhaustion become controlled hook failure. Hook failure rejects the request unless the specific hook is explicitly configured as non-security telemetry; security hooks always fail closed.
+
+## 7.14 Backend safety
+
+Backend destinations are statically registered in trusted proxy configuration. Client input cannot select a backend URL.
+
+- Validate scheme, hostname and port at build and startup.
+- Resolve DNS and validate every resolved address.
+- Block loopback, link-local, metadata and private ranges by default; allow only explicitly configured private service destinations.
+- Pin/validate resolved addresses at connection time to prevent DNS rebinding.
+- Disable redirects by default.
+- If redirects are explicitly enabled, validate every redirect target under the same egress policy.
+- Require TLS certificate verification by default.
+- Do not forward credentials across authority changes.
+- Set connect, TLS, response-header, idle and total timeouts.
+- Use bounded connection pools and circuit breakers.
+- Do not retry non-idempotent methods automatically.
+
+## 7.15 Response handling
+
+- Enforce response header and body limits.
+- Validate configured response schemas.
+- Strip hop-by-hop and internal headers.
+- Remove backend diagnostics and secret-bearing headers.
+- Set safe cache policy.
+- Add request ID.
+- Do not disclose backend hostname or internal topology.
+- Streaming is allowed only when response policy does not require full-body validation; otherwise buffer within a strict maximum.
+- Cancel upstream work on client disconnect unless a documented operation policy requires completion.
+- Do not retry non-idempotent operations automatically.
+
+## 7.16 Request processing algorithm
+
+```text
+function handle(raw_request):
+    acquire_connection_budget()
+    enforce_header_and_request_line_limits()
+
+    request = strict_normalize(raw_request)
+    if invalid(request):
+        reject(400)
+
+    route = route_table.match(request.method, request.canonical_path)
+    if route == NONE:
+        reject(404)
+
+    blueprint = blueprint_registry.get(route.blueprint_id, route.version)
+    if blueprint == NONE or blueprint.disabled:
+        reject(404)
+
+    enforce_ip_and_route_admission_limits(blueprint)
+
+    identity = authenticate(request, blueprint.auth_profile)
+    if required_auth_failed:
+        reject(401)
+
+    signature = verify_signature(request, identity, blueprint.signature_profile)
+    if required_signature_failed:
+        reject(401)
+
+    consume_nonce_atomically(request, signature, blueprint.replay_policy)
+    if replay_or_store_failure:
+        reject(409_or_503)
+
+    enforce_route_and_scope_authorization(identity, blueprint)
+
+    body = read_body_with_deadline_and_size_limit(request)
+    parsed = strict_parse_body(body, blueprint.content_type)
+    validate_schema_exactly(parsed, blueprint.schema)
+
+    enforce_object_and_property_authorization(identity, parsed, blueprint)
+    enforce_subject_tenant_and_route_limits(identity, blueprint)
+
+    hook_result = execute_sandboxed_hooks(
+        stage = AFTER_SCHEMA_VALIDATION,
+        context = immutable_context(identity, blueprint),
+        input = validated_body
+    )
+    if hook_result.denied_or_failed:
+        reject(controlled_status)
+
+    outbound = construct_request_from_registered_backend(
+        backend_id = blueprint.backend_id,
+        allowed_path_mapping = blueprint.path_mapping,
+        validated_headers = blueprint.forward_headers,
+        validated_body = validated_body
+    )
+
+    response = transport.forward(outbound, deadline, egress_policy)
+    enforce_response_limits(response)
+    validate_response_if_required(response, blueprint)
+    run_allowed_after_response_hooks()
+    sanitize_response_headers()
+    return response
+```
+
+The actual implementation may split these operations across middleware, but it must preserve the security invariants and prove that no rejected request reaches the backend.
+
+---
+
+# 8. Frontman SDK
+
+## 8.1 Purpose
+
+Frontman is a TypeScript/JavaScript SDK imported by frontend applications. It exposes typed methods generated from the public blueprint manifest. It helps construct correct requests; it is not a security authority.
+
+## 8.2 SDK responsibilities
+
+- Load a public blueprint manifest.
+- Generate or expose typed request methods.
+- Validate local input for developer feedback.
+- Normalize method, path, query and body.
+- Obtain session-bound signing key.
+- Construct signature according to the exact Elenktis profile.
+- Add request ID, timestamp and nonce.
+- Send through fetch with abort/timeout support.
+- Parse typed response envelopes.
+- Expose safe errors.
+- Never contain permanent shared secrets or server private keys.
+
+## 8.3 Public API
+
+```typescript
+const client = createFrontman({
+  baseURL: "https://api.example.com",
+  manifest: accountManifest,
+  session: sessionProvider
+});
+
+const result = await client.account.updateProfile({
+  name: "Example",
+  phone: "8760000000"
+});
+```
+
+The SDK must not let application code override protected signature components after signing. If the request body or protected headers change, it must sign the final serialized request again. The RP independently repeats all validation.
+
+## 8.4 Manifest generation
+
+The compiler emits a public manifest containing route IDs, methods, paths, field schemas, blueprint versions, signature profile identifiers and response types. It contains no private backend addresses unless explicitly marked public, no secrets and no internal policy expressions.
+
+---
+
+# 9. CLI, project format and tooling
+
+## 9.1 Project manifest
+
+`elen.toml` defines:
+- Project name.
+- Language version.
+- Entry modules.
+- Dependency versions.
+- Build targets.
+- Compiler options.
+- Proxy artifact output.
+- Test settings.
+
+Example:
+
+```toml
+[project]
+name = "account-service"
+language = "1.0"
+
+[build]
+entry = "src/main.elen"
+output = "build/"
+
+[proxy]
+source = "src/proxy.elen"
+artifact = "build/account.elrp"
+```
+
+Unknown manifest keys are errors unless inside an explicitly namespaced extension table.
+
+## 9.2 CLI commands
+
+```text
+elen init <project>
+elen check
+elen build
+elen run
+elen test
+elen fmt
+elen lint
+elen doc
+elen package build
+elen package verify
+elen proxy validate
+elen proxy build
+elen proxy run
+elen proxy inspect
+elen proxy test
+elen version
+elen help
+```
+
+Every command has stable exit codes and `--json` diagnostics. `elen proxy run` requires explicit development mode when using insecure local-only test settings. Production mode never disables security checks.
+
+## 9.3 Formatter
+
+The formatter is deterministic and canonical:
+- Four spaces per indentation level.
+- One declaration per logical line.
+- Trailing commas in multiline lists.
+- Spaces around binary operators.
+- Blank line between top-level declarations.
+- Stable import ordering.
+- No semantic changes.
+- `elen fmt --check` returns nonzero if formatting differs.
+
+## 9.4 Linter
+
+Check unused declarations, unreachable code, excessive complexity, unsafe resource use, ignored errors, excessive nesting, unbounded loops in hook contexts, missing deadlines, insecure proxy settings, dynamic backend destinations and missing limits.
+
+---
+
+# 10. Package manager and dependency model
+
+- Package source is a registry or explicit Git/HTTPS source declared in `elen.toml`.
+- `elen.lock` records exact versions, source, content digest and transitive dependencies.
+- Builds use lockfile-resolved dependencies only.
+- Package archives are content-addressed and checksum verified.
+- Packages do not run install scripts.
+- Dependency permissions/capabilities are declared and reviewed.
+- Reject dependency path traversal, archive bombs and duplicate conflicting module names.
+- Support offline cache and reproducible builds.
+- Dependency updates require explicit user action and lockfile changes.
+
+---
+
+# 11. Error model and diagnostics
+
+Compiler diagnostic structure:
+
+```text
+Diagnostic {
+    code: String
+    severity: ERROR | WARNING | NOTE
+    message: String
+    file: String
+    start_line: UInt
+    start_column: UInt
+    end_line: UInt
+    end_column: UInt
+    notes: Array<DiagnosticNote>
+    help: Option<String>
+}
+```
+
+Runtime errors include stable error codes, safe messages and optional source locations. Do not expose stack traces or internal paths to untrusted HTTP clients.
+
+Proxy status mapping:
+- `400`: malformed protocol/message.
+- `401`: authentication or required signature failure.
+- `403`: authenticated but unauthorized.
+- `404`: unknown route/blueprint where disclosure policy requires concealment.
+- `409`: replay or idempotency conflict.
+- `413`: request too large.
+- `415`: unsupported content type/encoding.
+- `422`: structurally valid transport but schema-invalid content.
+- `429`: rate/admission limit.
+- `502`: invalid or failed upstream response.
+- `503`: unavailable required dependency or capacity.
+- `504`: upstream timeout.
+
+Do not return internal validation details that reveal protected fields or authorization rules. Use request IDs for support correlation.
+
+---
+
+# 12. Observability and operations
+
+## 12.1 Logs
+
+Structured fields:
+- Timestamp.
+- Request ID.
+- Proxy ID.
+- Route/blueprint ID and version.
+- Decision.
+- Status.
+- Duration.
+- Upstream duration.
+- Rejection category.
+- Safe subject pseudonym where policy permits.
+
+Never log body contents by default, Authorization, Cookie, Set-Cookie, signatures, private keys, access tokens or secret values. Redaction must occur before serialization.
+
+## 12.2 Metrics
+
+Provide:
+- Total accepted/rejected requests.
+- Rejection reason counts.
+- Requests in flight.
+- Route latency histograms.
+- Upstream latency.
+- Bytes in/out.
+- Signature verification failures.
+- Replay detections.
+- Authentication failures.
+- Rate-limit events.
+- Hook fuel/memory usage.
+- VM task count.
+- Scheduler queue depth.
+- Backend pool utilization.
+- Policy reload successes/failures.
+
+## 12.3 Health
+
+- Liveness: process and core runtime are alive.
+- Readiness: artifacts loaded and required dependencies available.
+- Health endpoints reveal no secrets or internal configuration.
+- Graceful shutdown stops new admission, drains within a deadline, cancels remaining work and closes connections.
+
+## 12.4 Policy lifecycle
+
+- Load candidate artifact.
+- Verify digest, publisher signature, compatibility and semantic validity.
+- Build immutable route/blueprint/policy snapshot.
+- Initialize required dependencies.
+- Run validation/self-tests.
+- Atomically swap active snapshot.
+- Retain last known good snapshot for rollback.
+- Audit activation and rollback.
+- If candidate fails, leave active snapshot unchanged.
+
+---
+
+# 13. Security model and threat controls
+
+## 13.1 Threats
+
+Address:
+- Malformed requests and parser differential.
+- Request smuggling.
+- Path traversal.
+- Signature tampering.
+- Replay.
+- Session/key theft.
+- Object/property authorization bypass.
+- Tenant isolation failure.
+- SSRF and DNS rebinding.
+- Resource exhaustion.
+- Hook sandbox escape.
+- Artifact tampering.
+- Supply-chain/package compromise.
+- Secret leakage.
+- Policy reload race.
+- Backend response abuse.
+- Denial of service through expensive cryptographic/schema work.
+
+## 13.2 Trust boundaries
+
+- Frontend: untrusted.
+- Frontman: untrusted helper.
+- Internet/client request: untrusted.
+- RP listener: exposed boundary.
+- Compiled artifact: untrusted until signature/digest/compatibility validation succeeds.
+- Hook source: untrusted until compile and capability validation; still sandboxed at runtime.
+- Backend: trusted only according to registered destination and TLS identity.
+- Identity provider: trusted only through configured issuer/key/introspection verification.
+- Key/nonce store: required trusted infrastructure for configured security guarantees.
+
+## 13.3 Administrative protection
+
+Proxy artifact updates, key changes and policy activation require authenticated administrative identity and explicit authorization. Audit security-sensitive changes. Use least privilege. Do not expose admin control endpoints on public listener by default.
+
+---
+
+# 14. Repository structure
+
+```text
+elenktis/
+âââ README.md
+âââ SECURITY.md
+âââ CONTRIBUTING.md
+âââ go.mod
+âââ go.sum
+âââ Makefile
+âââ elen.toml
+âââ elen.lock
+âââ cmd/elen/main.go
+âââ compiler/
+â   âââ source/
+â   âââ lexer/
+â   âââ token/
+â   âââ parser/
+â   âââ ast/
+â   âââ resolver/
+â   âââ types/
+â   âââ semantic/
+â   âââ ownership/
+â   âââ hir/
+â   âââ mir/
+â   âââ optimize/
+â   âââ bytecode/
+â   âââ verifier/
+â   âââ artifact/
+âââ vm/
+â   âââ engine/
+â   âââ frames/
+â   âââ memory/
+â   âââ scheduler/
+â   âââ capabilities/
+â   âââ host/
+â   âââ limits/
+â   âââ debug/
+âââ runtime/
+â   âââ context/
+â   âââ errors/
+â   âââ resources/
+â   âââ concurrency/
+â   âââ telemetry/
+âââ stdlib/
+â   âââ core/
+â   âââ collections/
+â   âââ time/
+â   âââ encoding/
+â   âââ crypto/
+â   âââ filesystem/
+â   âââ network/
+âââ proxy/
+â   âââ listener/
+â   âââ normalize/
+â   âââ router/
+â   âââ admission/
+â   âââ blueprint/
+â   âââ validation/
+â   âââ authentication/
+â   âââ signatures/
+â   âââ replay/
+â   âââ authorization/
+â   âââ ratelimit/
+â   âââ hooks/
+â   âââ backend/
+â   âââ transport/
+â   âââ response/
+â   âââ artifacts/
+â   âââ lifecycle/
+â   âââ observability/
+âââ frontman/
+â   âââ typescript/
+â   âââ generator/
+â   âââ examples/
+âââ tools/
+â   âââ formatter/
+â   âââ linter/
+â   âââ test-runner/
+â   âââ docgen/
+âââ docs/
+â   âââ language/
+â   âââ grammar/
+â   âââ memory/
+â   âââ concurrency/
+â   âââ compiler/
+â   âââ proxy/
+â   âââ security/
+â   âââ operations/
+âââ examples/
+â   âââ hello/
+â   âââ collections/
+â   âââ async/
+â   âââ account-proxy/
+âââ tests/
+    âââ lexer/
+    âââ parser/
+    âââ types/
+    âââ ownership/
+    âââ compiler/
+    âââ vm/
+    âââ concurrency/
+    âââ proxy/
+    âââ security/
+    âââ frontman/
+    âââ fuzz/
+    âââ integration/
+```
+
+Package boundaries must follow dependency direction. Compiler packages must not import proxy runtime packages. The proxy runtime may import the VM interfaces but not compiler internals. Frontman is a separate TypeScript package generated from public manifest definitions.
+
+---
+
+# 15. Testing and quality gates
+
+## 15.1 Language tests
+
+For every grammar feature create valid, invalid, AST, type-check, bytecode and runtime tests. Test diagnostic locations and stable error codes.
+
+## 15.2 Compiler tests
+
+- Lexer/parser fuzzing.
+- Deep nesting and oversized input.
+- Import cycles.
+- Type inference ambiguity.
+- Generic instantiation limits.
+- Ownership and borrow rejection.
+- Deterministic bytecode.
+- Artifact corruption.
+- Invalid jump targets.
+- Invalid stack types.
+- Invalid host capability indices.
+- VM cancellation and panic isolation.
+
+## 15.3 Proxy tests
+
+Test:
+- Missing/invalid signature.
+- Signature over wrong method/path/authority/body.
+- Expired/future timestamp.
+- Reused nonce.
+- Wrong audience/blueprint/key binding.
+- Missing/expired/revoked identity.
+- Wrong object owner.
+- Unauthorized property.
+- Unknown/duplicate JSON fields.
+- Oversized/deep body.
+- Conflicting HTTP framing.
+- Encoded path traversal.
+- Spoofed forwarding/identity headers.
+- Client-selected backend.
+- DNS rebinding.
+- Forbidden redirect.
+- Rate/concurrency/resource exhaustion.
+- Hook infinite loop, panic, memory exhaustion and forbidden capability.
+- Replay-store outage.
+- Backend timeout and malformed response.
+- Policy reload while traffic is active.
+
+Every rejected-request test must verify that the backend received zero requests.
+
+## 15.4 Race and fuzz tests
+
+Use Go race detector in CI. Fuzz parser, artifact decoder, HTTP normalizer, signature parser, schema validator and route matcher. Run concurrency tests for nonce atomicity, policy swaps, shutdown and cancellation.
+
+## 15.5 Performance benchmarks
+
+Measure throughput, p50/p95/p99 latency, allocations/request, bytes/request, peak memory, CPU/request, signature cost, schema cost, hook cost, backend connection reuse and concurrency saturation. Record hardware, OS, Go version, build flags, payload, concurrency and duration. Never claim a benchmark result without a reproducible test.
+
+---
+
+# 16. Implementation sequence
+
+The architecture above is final. The sequence below is the required order of construction; a stage boundary is not permission to leave a design decision open.
+
+### Stage 0 â Repository baseline
+Create module, repository structure, CLI skeleton, CI, formatting, linting, test conventions, diagnostics and version constants. Gate: clean checkout builds and tests.
+
+### Stage 1 â Grammar and language fixtures
+Implement the exact grammar, token definitions, operator precedence, source rules and valid/invalid fixture corpus. Gate: grammar tests define every accepted construct.
+
+### Stage 2 â Lexer and parser
+Implement UTF-8 lexer, source spans, Pratt expressions, declaration/statement parser, AST and diagnostic recovery. Gate: all fixtures pass; fuzz tests find no panic/hang.
+
+### Stage 3 â Modules and semantic analysis
+Implement module loader, import resolver, symbol table, name resolution, visibility and semantic diagnostics. Gate: undefined/duplicate/cyclic/invalid references rejected.
+
+### Stage 4 â Type system
+Implement primitive/composite types, inference, structs, enums, interfaces, Result/Option and generic monomorphization. Gate: positive and negative type fixtures pass.
+
+### Stage 5 â Ownership and resource checker
+Implement move rules, immutable/mutable borrowing, lifetime constraints, task capture rules, arena escape checks and deterministic cleanup semantics. Gate: invalid ownership programs rejected and cleanup tests pass.
+
+### Stage 6 â IR and bytecode
+Implement HIR, MIR, verifier contracts, opcode table, bytecode generator and artifact serializer. Gate: deterministic verified artifacts generated.
+
+### Stage 7 â VM
+Implement artifact loader, bytecode verifier, frames, execution, error propagation, fuel, quotas, cancellation, host capability registry and panic isolation. Gate: valid programs run; malformed bytecode is rejected.
+
+### Stage 8 â Standard library and CLI
+Implement core, collections, strings, bytes, time, encoding, logging, testing, formatter, linter and package tooling. Gate: multi-file application builds, runs and tests.
+
+### Stage 9 â Concurrency and networking
+Implement async/await, task groups, channels, synchronization, cancellation, HTTP/TLS/network APIs and bounded scheduler. Gate: concurrency, cancellation, race and network tests pass.
+
+### Stage 10 â Proxy language and manifest compiler
+Implement proxy AST constructs, backend/request/schema/policy declarations, compile-time security checks, canonical manifest and `.elrp` artifact. Gate: valid definitions compile and unsafe/ambiguous definitions fail.
+
+### Stage 11 â RP listener and transport
+Implement listener, strict HTTP normalization, route matcher, backend registry, connection pools, timeouts, forwarding, response limits and graceful shutdown. Gate: test policy routes only to registered test backend.
+
+### Stage 12 â Security enforcement
+Implement authentication, signature verification, nonce store, schema validation, authorization, egress restrictions, rate/concurrency limits and response policy. Gate: negative security suite proves rejected requests never reach backend.
+
+### Stage 13 â Hook sandbox
+Implement hook stages, capability registry, VM quotas, fuel, memory, stack, deadline, panic isolation and immutable protected context. Gate: adversarial hook tests cannot bypass mandatory checks.
+
+### Stage 14 â Frontman SDK
+Implement manifest loader, TypeScript types, request generation, WebCrypto session keys, canonical signing, cancellation, typed responses and examples. Gate: valid requests pass and modified/replayed requests fail.
+
+### Stage 15 â Production operations
+Implement structured logs, metrics, tracing, readiness/liveness, atomic policy activation, rollback, shared replay storage, deployment guides, load/soak tests and security review. Gate: production acceptance scenario passes.
+
+Each stage must leave the repository buildable and tests passing. No stage may be marked complete with placeholder behavior, TODO security logic or untested acceptance criteria.
+
+---
+
+# 17. Required implementation-agent behavior
+
+The implementation agent must:
+1. Read this entire specification before editing.
+2. Inspect the existing repository and preserve valid work.
+3. Work on one stage at a time in the defined order.
+4. Before a stage, list files to create/change and exact behavior.
+5. Implement the complete stage, not just scaffolding.
+6. Add unit, integration and negative tests with the implementation.
+7. Run formatter, linter, static checks, tests and relevant fuzz/race tests.
+8. Fix failures before proceeding.
+9. Update documentation and progress checklist.
+10. Report exact commands and real test results.
+11. Never claim a test passed unless it was executed.
+12. Never replace implementation with a mock, TODO, hard-coded allow or placeholder.
+13. Never weaken mandatory security to make a demo work.
+14. Never add a new language feature without updating grammar, AST, type checker, compiler, VM, formatter, docs and conformance tests.
+15. Never change a public artifact or blueprint contract without a version change and compatibility tests.
+
+Progress report format:
+
+```text
+STAGE:
+STATUS: COMPLETE | BLOCKED
+
+IMPLEMENTED:
+FILES CREATED:
+FILES MODIFIED:
+TEST COMMANDS:
+TEST RESULTS:
+SECURITY TEST RESULTS:
+KNOWN DEFECTS:
+ACCEPTANCE GATE: PASS | FAIL
+NEXT STAGE:
+```
+
+If a requirement cannot be implemented as written, stop the affected stage, explain the concrete technical blocker and propose a specific architecture decision. Do not silently invent a substitute.
+
+---
+
+# 18. Final acceptance scenario
+
+The product is accepted only when this complete flow works:
+
+1. Developer initializes an Elenktis project.
+2. Developer writes ordinary custom Elenktis functions and types.
+3. Developer writes a backend declaration and a proxy with one or more request blueprints.
+4. Developer writes a custom hook using the defined function signature.
+5. Compiler parses source, resolves modules, checks types and ownership, validates proxy declarations and compiles bytecode plus manifest.
+6. Artifact verifier accepts the valid artifact and rejects tampered/incompatible artifacts.
+7. RP loads the artifact and builds an immutable policy snapshot.
+8. Frontman loads the matching public manifest and exposes typed request functions.
+9. User authenticates and establishes a session-bound signing key.
+10. Frontman constructs and signs a permitted request.
+11. RP normalizes the request and verifies route, identity, signature, timestamp, nonce, schema, authorization, limits and hook result.
+12. RP forwards only to the statically registered backend.
+13. RP enforces response limits and configured response validation.
+14. Frontman receives a typed response.
+15. Malformed, unsigned, tampered, replayed, unauthorized, oversized, unknown-field and forbidden-destination requests are rejected.
+16. Tests prove every rejected request never reached the backend.
+17. A valid policy update activates atomically; invalid update leaves the old snapshot active.
+18. Graceful shutdown drains/cancels work safely.
+19. Metrics and logs expose useful operational data without leaking secrets.
+20. The same language conformance suite passes on every supported platform.
+
+---
+
+# 19. Reference standards and implementation documentation
+
+Use primary documentation as technical references:
+- Go language and runtime: https://go.dev/doc/
+- Go memory model: https://go.dev/ref/mem
+- Go garbage collector guide: https://go.dev/doc/gc-guide
+- Go fuzzing: https://go.dev/doc/security/fuzz/
+- Go HTTP reverse proxy: https://pkg.go.dev/net/http/httputil
+- Rust ownership concepts: https://doc.rust-lang.org/book/ch04-00-understanding-ownership.html
+- RFC 9421 HTTP Message Signatures: https://www.rfc-editor.org/rfc/rfc9421.html
+- OWASP API Security Top 10: https://owasp.org/API-Security/editions/2023/en/0x11-t10/
+- NIST API protection guidance: https://csrc.nist.gov/pubs/sp/800/228/upd1/final
+
+These references inform implementation. The normative requirements in this document control Elenktis behavior.
+
+---
+
+# 20. Final product definition
+
+Elenktis 1.0 is a general-purpose, readable, statically typed language implemented in Go. It has a formally specified grammar, explicit type and ownership rules, deterministic resource cleanup, structured concurrency, a typed bytecode compiler and verifier, a bounded VM, standard libraries, CLI and package tooling.
+
+Its defining platform capability is the creation of programmable Request Proxies. Developers write ordinary Elenktis code and proxy declarations. The compiler produces verified artifacts and public request blueprint manifests. The Go RP runtime independently enforces request normalization, structural validity, authentication, cryptographic authenticity, authorization, replay prevention, resource limits and backend destination policy. Frontman helps frontend applications construct requests that conform to published blueprints, but the RP never trusts Frontman as a security authority.
+
+The language, compiler, VM, proxy runtime and Frontman SDK are modular systems connected through explicit, versioned contracts. The architecture, syntax, semantics, algorithms, interfaces, security invariants, repository layout, implementation sequence and acceptance criteria are defined above. Implementation agents are responsible for building and testing these decisions, not redesigning them.

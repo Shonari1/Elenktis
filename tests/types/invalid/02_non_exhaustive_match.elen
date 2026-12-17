@@ -1,0 +1,16 @@
+// expect-error: ELEN-TYP-0014
+module fixtures.types.invalid_match
+
+pub type State enum {
+    Init,
+    Running,
+    Stopped,
+}
+
+pub fn code(s: State) -> Int {
+    match s {
+        State.Init => { return 0 }
+        State.Running => { return 1 }
+    }
+    return -1
+}

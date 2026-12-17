@@ -1,0 +1,9 @@
+// expect-error: ELEN-OWN-0003
+module fixtures.ownership.invalid_borrow_conflict
+
+pub fn bad_borrows() -> Int {
+    var nums: List<Int> = [1, 2]
+    let r = &nums
+    let m = &mut nums
+    return (*r).len() + (*m).len()
+}

@@ -1,0 +1,9 @@
+// FIXTURE: invalid
+// EXPECT_ERROR: ELEN-PAR-0004 assignment is a statement, not an expression
+module fixtures.parser.assign_expr
+
+pub fn bad() -> Int {
+    var y = 0
+    let x = (y = 1)
+    return x
+}

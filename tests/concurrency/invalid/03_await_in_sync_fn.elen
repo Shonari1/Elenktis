@@ -1,0 +1,10 @@
+// expect-error: ELEN-SEM-0002
+module fixtures.concurrency.invalid_await_in_sync
+
+import core.concurrency
+import core.time
+
+pub fn main() -> Int {
+    await concurrency.sleep(time.duration_millis(1))
+    return 0
+}

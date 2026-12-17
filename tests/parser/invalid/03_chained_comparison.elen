@@ -1,0 +1,7 @@
+// FIXTURE: invalid
+// EXPECT_ERROR: ELEN-PAR-0003 chained comparison operators are forbidden
+module fixtures.parser.chained_cmp
+
+pub fn bad(a: Int, b: Int, c: Int) -> Bool {
+    return a < b < c
+}

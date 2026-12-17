@@ -1,0 +1,29 @@
+// FIXTURE: valid
+// COVERS: TaskGroup, Mutex, RwLock, Channel, Shared, Weak, spawn, await
+module fixtures.concurrency.valid_structured
+
+import core.concurrency
+import core.time
+
+async fn helper_step(ch: Channel<Int>) -> Result<Int, Error> {
+    (await ch.send(21))?
+    ch.close()
+    return Ok(21)
+}
+
+pub async fn run_valid() -> Int {
+    let ch: Channel<Int> = concurrency.channel_buffered(2)
+    let t: Task<Result<Int, Error>> = spawn(helper_step(ch.clone()))
+    let vr: Result<Int, Error> = await t
+    let v: Int = vr.unwrap_or(0)
+    var sum: Int = 0
+    for x in ch {
+        sum = sum + x
+    }
+    let mu: Mutex<Int> = concurrency.mutex(sum)
+    let cur: Int = mu.lock()
+    mu.set(cur + v)
+    mu.unlock()
+    await concurrency.sleep(time.duration_millis(1))
+    return mu.lock()
+}

@@ -1,0 +1,8 @@
+// FIXTURE: invalid
+// EXPECT_ERROR: ELEN-PAR-0002 duplicate module declaration
+module first_mod
+module second_mod
+
+pub fn main() -> Int {
+    return 0
+}

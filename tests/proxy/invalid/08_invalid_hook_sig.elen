@@ -1,0 +1,25 @@
+// expect-error: ELEN-TYP-0017
+module fixtures.proxy.invalid_hook_sig
+
+import proxy
+
+backend B {
+    origin = "https://api.internal"
+    connect_timeout = 1s
+}
+
+fn bad_hook(x: Int) -> Int {
+    return x
+}
+
+proxy P {
+    listen = "0.0.0.0:8080"
+    use_backend = B
+    limits { max_body_bytes = 4KB }
+    request R {
+        id = "r.v1"
+        method = GET
+        path = "/items"
+    }
+    hook after_authentication = bad_hook
+}
