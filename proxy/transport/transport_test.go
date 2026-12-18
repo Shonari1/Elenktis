@@ -139,3 +139,49 @@ func TestTransportCircuitBreakerOpensAndRecovers(t *testing.T) {
 	}
 	_ = upHits
 }
+
+func TestTransportHTTP2AndSSEStream(t *testing.T) {
+	sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Server", "leak-internal")
+		_, _ = w.Write([]byte("data: chunk-1\n\n"))
+	}))
+	defer sseSrv.Close()
+
+	pool := NewPool(PoolConfig{AllowPrivateInTests: true})
+	defer pool.Close()
+
+	dest, err := backend.ResolveDestination(blueprint.BackendSpec{
+		Name:             "SSEUp",
+		Origin:           sseSrv.URL,
+		TLS:              "disabled",
+		ConnectTimeoutNs: int64(time.Second),
+		RequestTimeoutNs: int64(time.Second),
+		MaxConnections:   8,
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entry := pool.getOrCreate(dest)
+	if tr, ok := entry.client.Transport.(*http.Transport); !ok || !tr.ForceAttemptHTTP2 {
+		t.Fatal("expected ForceAttemptHTTP2 enabled on pooled transport")
+	}
+
+	res, err := pool.ForwardOrStream(context.Background(), dest, &ForwardRequest{
+		Method:        http.MethodGet,
+		CanonicalPath: "/events",
+		RequestID:     "sse-1",
+		Authenticated: true,
+	}, 4096)
+	if err != nil || res.Stream == nil {
+		t.Fatalf("expected SSE stream result, got res=%+v err=%v", res, err)
+	}
+	_ = res.Stream.Body.Close()
+	if res.Release != nil {
+		res.Release()
+	}
+	if res.Headers.Get("Server") != "" || res.Headers.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected sanitized streaming headers, got %+v", res.Headers)
+	}
+}

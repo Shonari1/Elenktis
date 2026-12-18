@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"elenktis/proxy/authentication"
 	"elenktis/proxy/blueprint"
+	"elenktis/proxy/normalize"
 	"elenktis/proxy/signatures"
 	elcrypto "elenktis/stdlib/crypto"
 )
@@ -235,5 +237,64 @@ func TestListenerTLSStartAndGracefulShutdown(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("server did not shut down cleanly after context cancellation")
+	}
+}
+
+func TestBuildForwardQueryAndSSEPassthrough(t *testing.T) {
+	norm := &normalize.NormalizedRequest{
+		QueryParams: map[string][]string{
+			"role": {"user", "admin"},
+		},
+	}
+	qFirst := buildForwardQuery(blueprint.RequestSpec{UnknownFields: "ignore", DuplicateFields: "first"}, norm)
+	if qFirst != "role=user" {
+		t.Fatalf("expected first duplicate deduplication, got %q", qFirst)
+	}
+	qLast := buildForwardQuery(blueprint.RequestSpec{UnknownFields: "ignore", DuplicateFields: "last"}, norm)
+	if qLast != "role=admin" {
+		t.Fatalf("expected last duplicate deduplication, got %q", qLast)
+	}
+
+	sseBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: live-ok\n\n"))
+	}))
+	defer sseBackend.Close()
+
+	bundle := buildTestBundle(t, sseBackend.URL, "disabled", "none")
+	bundle.Manifest.Proxies[0].Requests[0].Method = http.MethodGet
+	bundle.Manifest.Proxies[0].Requests[0].Path = "/v1/events"
+	bundle.Manifest.Proxies[0].Requests[0].CanonicalPath = "/v1/events"
+	bundle.Manifest.Proxies[0].Requests[0].Segments = []blueprint.RouteSegment{
+		{Kind: "literal", Value: "v1"},
+		{Kind: "literal", Value: "events"},
+	}
+	bundle.Manifest.Proxies[0].Requests[0].Authentication = "none"
+	bundle.Manifest.Proxies[0].Requests[0].Signature = "none"
+	bundle.Manifest.Proxies[0].Requests[0].Authorize = nil
+	bundle.Manifest.Proxies[0].Requests[0].Body = nil
+	bundle.Manifest.Proxies[0].Requests[0].ReplayProtection = nil
+
+	srv, err := NewServer(Config{
+		Bundle:              bundle,
+		DevHTTP:             true,
+		AllowPrivateBackend: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge := httptest.NewServer(srv.Handler())
+	defer edge.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, edge.URL+"/v1/events", nil)
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := edge.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(bodyBytes), "data: live-ok") {
+		t.Fatalf("expected SSE passthrough, got code=%d body=%q", resp.StatusCode, string(bodyBytes))
 	}
 }

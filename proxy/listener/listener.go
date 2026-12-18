@@ -24,6 +24,7 @@ import (
 	"elenktis/proxy/signatures"
 	"elenktis/proxy/transport"
 	"elenktis/proxy/validation"
+	"elenktis/runtime/telemetry"
 )
 
 // HookInput passes immutable context into a Stage 13 sandboxed hook executor.
@@ -91,19 +92,24 @@ type Config struct {
 	DrainTimeout          time.Duration
 
 	// Isolated Admin / Operations endpoint configuration (Section 13.3: never on public listener).
-	AdminListenAddr string
-	AdminTLSConfig  *tls.Config
-	AdminAuth       lifecycle.AdminAuthenticator
+	AdminListenAddr        string
+	AdminTLSConfig         *tls.Config
+	AdminAuth              lifecycle.AdminAuthenticator
+	AdminRequireClientCert bool
+
+	// Optional OpenTelemetry OTLP/HTTP collector endpoint.
+	OTLPEndpoint string
+	OTLPClient   *http.Client
 }
 
 // Server serves one Request Proxy with atomic snapshot policy swaps and optional isolated admin endpoints.
 type Server struct {
-	cfg     Config
-	manager *lifecycle.Manager
-	obs     *observability.Recorder
-	auth    *authentication.Authenticator
-	sigs    *signatures.Verifier
-	replay  replay.Store
+	cfg            Config
+	manager        *lifecycle.Manager
+	obs            *observability.Recorder
+	auth           *authentication.Authenticator
+	sigs           *signatures.Verifier
+	replay         replay.Store
 	limiter        *ratelimit.Limiter
 	pool           *transport.Pool
 	trustedProxies []*net.IPNet
@@ -175,6 +181,9 @@ func NewServer(cfg Config) (*Server, error) {
 	if auth == nil {
 		auth = authentication.New(authentication.Config{})
 	}
+	if auth.HasDistributedSessions() {
+		obs.RegisterProbe("session_store", auth.PingSessions)
+	}
 	sigs := cfg.SignatureVerifier
 	if sigs == nil {
 		sigs = signatures.NewVerifier(nil, nil)
@@ -189,6 +198,9 @@ func NewServer(cfg Config) (*Server, error) {
 	lim := cfg.RateLimiter
 	if lim == nil {
 		lim = ratelimit.New(65536, nil)
+	}
+	if lim.HasDistributedBackend() {
+		obs.RegisterProbe("rate_limiter", lim.Ping)
 	}
 	pool := cfg.TransportPool
 	if pool == nil {
@@ -234,9 +246,10 @@ func NewServer(cfg Config) (*Server, error) {
 		srv.adminServer = &http.Server{
 			Addr: cfg.AdminListenAddr,
 			Handler: lifecycle.NewAdminHandler(lifecycle.AdminHandlerConfig{
-				Manager:       mgr,
-				Observability: obs,
-				Authenticator: cfg.AdminAuth,
+				Manager:           mgr,
+				Observability:     obs,
+				Authenticator:     cfg.AdminAuth,
+				RequireClientCert: cfg.AdminRequireClientCert,
 			}),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       15 * time.Second,
@@ -334,6 +347,15 @@ func (s *Server) Start(ctx context.Context) error {
 		}()
 	}
 
+	var otlpExp *telemetry.OTLPExporter
+	if s.cfg.OTLPEndpoint != "" {
+		otlpExp = telemetry.StartOTLPExporter(s.obs.Registry(), telemetry.OTLPConfig{
+			Endpoint:    s.cfg.OTLPEndpoint,
+			ServiceName: activeServiceName(s),
+			Client:      s.cfg.OTLPClient,
+		})
+	}
+
 	select {
 	case <-ctx.Done():
 		s.obs.SetDraining(true)
@@ -347,6 +369,7 @@ func (s *Server) Start(ctx context.Context) error {
 		if s.adminServer != nil {
 			_ = s.adminServer.Shutdown(shutCtx)
 		}
+		otlpExp.Close()
 		s.pool.Close()
 		return <-errCh
 	case sErr := <-errCh:
@@ -355,9 +378,17 @@ func (s *Server) Start(ctx context.Context) error {
 			_ = s.adminServer.Close()
 		}
 		_ = s.httpServer.Close()
+		otlpExp.Close()
 		s.pool.Close()
 		return sErr
 	}
+}
+
+func activeServiceName(s *Server) string {
+	if snap := s.manager.Active(); snap != nil && snap.Proxy.Name != "" {
+		return "elenktis-proxy-" + snap.Proxy.Name
+	}
+	return "elenktis-proxy"
 }
 
 func newRequestID() string {

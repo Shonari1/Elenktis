@@ -265,3 +265,50 @@ func TestAdminEndpointsEnforceAuthAndLeastPrivilege(t *testing.T) {
 		t.Fatalf("expected admin rollback 200 gen=1, got code=%d body=%s", rrRB.Code, rrRB.Body.String())
 	}
 }
+
+func TestAdminRateLimitAndMTLSClientCert(t *testing.T) {
+	pub, priv, err := elcrypto.MLDSA65GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs := observability.NewRecorder(nil, "")
+	v1Raw := buildSignedTestELRP(t, "/v1/one", priv)
+	b1, _ := artifacts.LoadBytes(v1Raw, artifacts.DefaultLoadConfig())
+	snap1, _ := BuildSnapshot(context.Background(), 1, b1, SnapshotOptions{AllowPrivateBackend: true})
+	mgr := NewManager(snap1, ManagerConfig{
+		PublisherPubKey: pub,
+		SnapshotOptions: SnapshotOptions{AllowPrivateBackend: true},
+		Observability:   obs,
+	})
+
+	h := NewAdminHandler(AdminHandlerConfig{
+		Manager:           mgr,
+		Observability:     obs,
+		Authenticator:     SingleTokenAdmin("adm-tok", "admin"),
+		RequireClientCert: true,
+		MaxAuthFailures:   2,
+		FailureWindow:     time.Minute,
+	})
+
+	// Missing verified client cert -> 401 and increments failure limiter.
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/admin/policy/status", nil)
+		req.RemoteAddr = "203.0.113.10:12345"
+		req.Header.Set("Authorization", "Bearer adm-tok")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 without client cert, got %d", rr.Code)
+		}
+	}
+
+	// 3rd attempt from same IP -> 429 rate limited.
+	reqBlocked := httptest.NewRequest(http.MethodGet, "/admin/policy/status", nil)
+	reqBlocked.RemoteAddr = "203.0.113.10:55555"
+	reqBlocked.Header.Set("Authorization", "Bearer adm-tok")
+	rrBlocked := httptest.NewRecorder()
+	h.ServeHTTP(rrBlocked, reqBlocked)
+	if rrBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after repeated admin auth failures, got %d", rrBlocked.Code)
+	}
+}

@@ -154,6 +154,32 @@ export class WebCryptoSessionSigner implements SessionSigner {
     return ml_dsa65.sign(payload, this.secretKey);
   }
 
+  static fromKeyPair(
+    keyId: string,
+    algorithm: SigningAlgorithm,
+    publicKey: Uint8Array,
+    secretKey: Uint8Array,
+  ): WebCryptoSessionSigner {
+    if (algorithm !== "ml-dsa-65" && algorithm !== "ml-dsa-87") {
+      throw new FrontmanError("ELEN_FRONTMAN_QUANTUM_UNSAFE_ALG", "unsupported signing algorithm", 400);
+    }
+    return new WebCryptoSessionSigner(keyId, algorithm, publicKey, secretKey);
+  }
+
+  exportRawKeyPair(): {
+    keyId: string;
+    algorithm: SigningAlgorithm;
+    publicKey: Uint8Array;
+    secretKey: Uint8Array;
+  } {
+    return {
+      keyId: this.keyId,
+      algorithm: this.algorithm,
+      publicKey: new Uint8Array(this.rawPublicKey),
+      secretKey: new Uint8Array(this.secretKey),
+    };
+  }
+
   async createRegistrationPayload(challenge: string): Promise<SessionKeyRegistration> {
     const spki = await this.exportPublicKeySpki();
     const challengeSig = await this.signChallenge(challenge);

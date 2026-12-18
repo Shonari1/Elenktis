@@ -103,6 +103,7 @@ func compileRequestSpec(req *ast.RequestDecl, defaultBackend string) ManifestReq
 			case "clock_skew":
 				if ns, ok := litDuration(prop.Value); ok {
 					rp.ClockSkewNs = ns
+					rp.HasClockSkew = true
 				}
 			case "store":
 				rp.Store = refName(prop.Value)

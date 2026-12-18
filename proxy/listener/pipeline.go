@@ -4,15 +4,11 @@ import (
 	"context"
 	stderrors "errors"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"elenktis/proxy/authentication"
 	"elenktis/proxy/authorization"
-	"elenktis/proxy/backend"
 	"elenktis/proxy/blueprint"
-	"elenktis/proxy/lifecycle"
 	"elenktis/proxy/normalize"
 	"elenktis/proxy/observability"
 	"elenktis/proxy/response"
@@ -136,7 +132,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	ev.RouteID = route.Request.ID
 
 	// 4. Per-IP rate limit prior to heavy crypto.
-	if err := s.limiter.AllowIP(route.Request.ID, norm.ClientIP, snap.Proxy.Limits.RateLimitRPM); err != nil {
+	if err := s.limiter.AllowIPContext(ctx, route.Request.ID, norm.ClientIP, snap.Proxy.Limits.RateLimitRPM); err != nil {
 		reject(err)
 		return
 	}
@@ -150,7 +146,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if id != nil && id.Subject != "" {
 		rawSubject = id.Subject
 		ev.SubjectID = id.Subject
-		if err := s.limiter.AllowSubject(route.Request.ID, id.Subject, snap.Proxy.Limits.RateLimitRPM); err != nil {
+		if err := s.limiter.AllowSubjectContext(ctx, route.Request.ID, id.Subject, snap.Proxy.Limits.RateLimitRPM); err != nil {
 			reject(err)
 			return
 		}
@@ -220,7 +216,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	fwdRawQuery := buildForwardQuery(route.Request, norm)
 
 	upStart := time.Now()
-	upResp, err := s.pool.Forward(ctx, dest, &transport.ForwardRequest{
+	res, err := s.pool.ForwardOrStream(ctx, dest, &transport.ForwardRequest{
 		Method:        norm.Method,
 		CanonicalPath: norm.CanonicalPath,
 		RawQuery:      fwdRawQuery,
@@ -237,7 +233,26 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(err)
 		return
 	}
+	if res.Release != nil {
+		defer res.Release()
+	}
+	if res.Stream != nil {
+		hookResp := &response.UpstreamResponse{StatusCode: res.Stream.StatusCode, Headers: res.Headers}
+		if err := s.runHookIfPresent(ctx, snap, "after_response", HookInput{
+			RequestID: reqID, Method: norm.Method, Path: norm.CanonicalPath, Headers: norm.Headers, Query: norm.QueryParams,
+			Route: route, Identity: id, Validated: validated, Response: hookResp,
+		}); err != nil {
+			_ = res.Stream.Body.Close()
+			reject(err)
+			return
+		}
+		written, _ := response.WriteStreaming(ctx, w, res.Stream.StatusCode, res.Headers, res.Stream.Body, reqID, snap.Proxy.Limits.MaxResponseBytes)
+		bytesOut = written
+		ev.Status = res.Stream.StatusCode
+		return
+	}
 
+	upResp := res.Buffered
 	// Optional hook stage: after_response.
 	if err := s.runHookIfPresent(ctx, snap, "after_response", HookInput{
 		RequestID: reqID, Method: norm.Method, Path: norm.CanonicalPath, Headers: norm.Headers, Query: norm.QueryParams,
@@ -323,81 +338,4 @@ func (s *Server) enforceAuthorization(ctx context.Context, norm *normalize.Norma
 		Request:  reqAttrs,
 		Tenant:   tenant,
 	})
-}
-
-func (s *Server) runHookIfPresent(ctx context.Context, snap *lifecycle.Snapshot, stage string, in HookInput) error {
-	hk, ok := snap.HooksByStage[stage]
-	if !ok {
-		return nil
-	}
-	if s.cfg.HookRunner != nil {
-		return s.cfg.HookRunner.RunHook(ctx, stage, hk, in)
-	}
-	if snap.HookRunner != nil {
-		return (&hookRunnerAdapter{r: snap.HookRunner}).RunHook(ctx, stage, hk, in)
-	}
-	return errors.New(errors.CodeForbidden, http.StatusForbidden, "proxy hook runner unavailable")
-}
-
-func lookupDestination(snap *lifecycle.Snapshot, b blueprint.BackendSpec) (*backend.Destination, bool) {
-	if snap == nil {
-		return nil, false
-	}
-	if d, ok := snap.Destinations[b.Module+"."+b.Name]; ok {
-		return d, true
-	}
-	d, ok := snap.Destinations[b.Name]
-	return d, ok
-}
-
-func buildForwardHeaders(spec blueprint.RequestSpec, norm *normalize.NormalizedRequest, validated *validation.ValidatedPayload, hasBody bool) http.Header {
-	fwd := make(http.Header)
-	if validated != nil {
-		for _, hf := range spec.Headers {
-			if val, ok := validated.Headers[hf.Name]; ok && val != nil {
-				if s, ok := val.(string); ok {
-					fwd.Set(hf.Name, s)
-				}
-			}
-		}
-	}
-	if hasBody {
-		ct := strings.ToLower(strings.TrimSpace(spec.ContentType))
-		if idx := strings.IndexByte(ct, ';'); idx >= 0 {
-			ct = strings.TrimSpace(ct[:idx])
-		}
-		if ct == "" && norm != nil {
-			ct = norm.ContentType
-		}
-		if ct == "" && validated != nil && len(validated.NormalizedJSON) > 0 {
-			ct = "application/json"
-		}
-		if ct != "" {
-			fwd.Set("Content-Type", ct)
-		}
-	}
-	return fwd
-}
-
-func buildForwardQuery(spec blueprint.RequestSpec, norm *normalize.NormalizedRequest) string {
-	if norm == nil || len(norm.QueryParams) == 0 {
-		return ""
-	}
-	if spec.UnknownFields == "ignore" {
-		return norm.RawQuery
-	}
-	if len(spec.Query) == 0 {
-		return ""
-	}
-	canon := make(url.Values, len(spec.Query))
-	for _, qf := range spec.Query {
-		if vals, ok := norm.QueryParams[qf.Name]; ok && len(vals) > 0 {
-			if spec.DuplicateFields == "last" {
-				canon.Set(qf.Name, vals[len(vals)-1])
-			} else {
-				canon.Set(qf.Name, vals[0])
-			}
-		}
-	}
-	return canon.Encode()
 }

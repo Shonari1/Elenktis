@@ -14,10 +14,8 @@ import (
 	"elenktis/compiler/artifact"
 	"elenktis/compiler/source"
 	"elenktis/proxy/artifacts"
-	"elenktis/proxy/lifecycle"
 	"elenktis/proxy/listener"
 	"elenktis/proxy/observability"
-	"elenktis/proxy/replay"
 	"elenktis/proxy/transport"
 	elcrypto "elenktis/stdlib/crypto"
 )
@@ -53,13 +51,17 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	target := "."
 	hasTarget := false
 	listenAddr, proxyName, tlsCert, tlsKey := "", "", "", ""
-	adminAddr, adminCert, adminKey := "", "", ""
+	adminAddr, adminCert, adminKey, adminClientCA := "", "", "", ""
 	adminToken := os.Getenv("ELEN_ADMIN_TOKEN")
+	redisURL := os.Getenv("ELEN_REDIS_URL")
 	replayDir, replayURL, replayToken := "", "", os.Getenv("ELEN_REPLAY_TOKEN")
+	rateLimitURL, rateLimitToken := "", os.Getenv("ELEN_RATELIMIT_TOKEN")
+	sessionURL, sessionToken := "", os.Getenv("ELEN_SESSION_TOKEN")
+	otlpEndpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
 	configPath, publisherKeyB64 := "", ""
 	subjectSalt := os.Getenv("ELEN_SUBJECT_SALT")
 	var trustedProxyFlags []string
-	devHTTP, allowPriv := false, false
+	devHTTP, allowPriv, rateLimitFailOpen := false, false, false
 
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -80,6 +82,8 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 			devHTTP = true
 		case a == "--allow-private-backends":
 			allowPriv = true
+		case a == "--ratelimit-fail-open":
+			rateLimitFailOpen = true
 		case func() bool { v, ok := consumeFlagVal("--listen"); val = v; return ok }():
 			listenAddr = val
 		case func() bool { v, ok := consumeFlagVal("--admin-listen"); val = v; return ok }():
@@ -90,12 +94,26 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 			adminCert = val
 		case func() bool { v, ok := consumeFlagVal("--admin-tls-key"); val = v; return ok }():
 			adminKey = val
+		case func() bool { v, ok := consumeFlagVal("--admin-client-ca"); val = v; return ok }():
+			adminClientCA = val
+		case func() bool { v, ok := consumeFlagVal("--redis-url"); val = v; return ok }():
+			redisURL = val
 		case func() bool { v, ok := consumeFlagVal("--replay-dir"); val = v; return ok }():
 			replayDir = val
 		case func() bool { v, ok := consumeFlagVal("--replay-url"); val = v; return ok }():
 			replayURL = val
 		case func() bool { v, ok := consumeFlagVal("--replay-token"); val = v; return ok }():
 			replayToken = val
+		case func() bool { v, ok := consumeFlagVal("--ratelimit-url"); val = v; return ok }():
+			rateLimitURL = val
+		case func() bool { v, ok := consumeFlagVal("--ratelimit-token"); val = v; return ok }():
+			rateLimitToken = val
+		case func() bool { v, ok := consumeFlagVal("--session-url"); val = v; return ok }():
+			sessionURL = val
+		case func() bool { v, ok := consumeFlagVal("--session-token"); val = v; return ok }():
+			sessionToken = val
+		case func() bool { v, ok := consumeFlagVal("--otlp-endpoint"); val = v; return ok }():
+			otlpEndpoint = val
 		case func() bool { v, ok := consumeFlagVal("--subject-salt"); val = v; return ok }():
 			subjectSalt = val
 		case func() bool { v, ok := consumeFlagVal("--trusted-proxies"); val = v; return ok }():
@@ -137,11 +155,35 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	if adminKey == "" {
 		adminKey = rtCfg.AdminTLSKey
 	}
+	if adminClientCA == "" {
+		adminClientCA = rtCfg.AdminClientCA
+	}
+	if redisURL == "" {
+		redisURL = rtCfg.RedisURL
+	}
 	if replayURL == "" {
 		replayURL = rtCfg.ReplayURL
 	}
 	if replayToken == "" {
 		replayToken = rtCfg.ReplayToken
+	}
+	if rateLimitURL == "" {
+		rateLimitURL = rtCfg.RateLimitURL
+	}
+	if rateLimitToken == "" {
+		rateLimitToken = rtCfg.RateLimitToken
+	}
+	if !rateLimitFailOpen {
+		rateLimitFailOpen = rtCfg.RateLimitFailOpen
+	}
+	if sessionURL == "" {
+		sessionURL = rtCfg.SessionURL
+	}
+	if sessionToken == "" {
+		sessionToken = rtCfg.SessionToken
+	}
+	if otlpEndpoint == "" {
+		otlpEndpoint = rtCfg.OTLPEndpoint
 	}
 	if subjectSalt == "" {
 		subjectSalt = rtCfg.SubjectSalt
@@ -158,12 +200,17 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	if tlsCfg == nil && !devHTTP {
 		return emitUsageError(stderr, jsonMode, "proxy run", "HTTPS TLS certificate (--tls-cert and --tls-key) required unless --dev-http is set")
 	}
-	adminTLSCfg, err := buildTLSServerConfig(adminCert, adminKey, "admin")
+	adminTLSCfg, err := buildTLSServerConfigWithClientCA(adminCert, adminKey, adminClientCA, "admin")
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0030", err.Error())
 	}
 	if adminAddr != "" && adminTLSCfg == nil && !devHTTP && !isLoopbackListenAddr(adminAddr) {
 		return emitUsageError(stderr, jsonMode, "proxy run", "--admin-tls-cert and --admin-tls-key required for non-loopback --admin-listen")
+	}
+	if otlpEndpoint != "" {
+		if err := validateEndpointURL(otlpEndpoint, devHTTP, "otlp"); err != nil {
+			return emitUsageError(stderr, jsonMode, "proxy run", err.Error())
+		}
 	}
 
 	bundle, code := loadProxyBundle(target, stderr, jsonMode, "proxy run")
@@ -171,25 +218,23 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 		return code
 	}
 
-	var replayStore replay.Store
-	if replayURL != "" {
-		if err := validateEndpointURL(replayURL, devHTTP, "replay"); err != nil {
-			return emitUsageError(stderr, jsonMode, "proxy run", err.Error())
-		}
-		replayStore = &replay.DistributedStore{
-			Backend: &replay.HTTPBackend{
-				Endpoint: replayURL,
-				Token:    replayToken,
-				Client:   buildSafeHTTPClient(allowPriv),
-			},
-		}
-	} else if replayDir != "" {
-		kv, err := replay.NewFileKVBackend(replayDir, 100000, nil)
-		if err != nil {
-			return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-PRX-0016", err.Error())
-		}
-		replayStore = &replay.DistributedStore{Backend: kv}
+	backends, err := buildClusterBackends(clusterBackendOpts{
+		RedisURL:          redisURL,
+		ReplayDir:         replayDir,
+		ReplayURL:         replayURL,
+		ReplayToken:       replayToken,
+		RateLimitURL:      rateLimitURL,
+		RateLimitToken:    rateLimitToken,
+		RateLimitFailOpen: rateLimitFailOpen,
+		SessionURL:        sessionURL,
+		SessionToken:      sessionToken,
+		DevHTTP:           devHTTP,
+		AllowPrivate:      allowPriv,
+	})
+	if err != nil {
+		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", err.Error())
 	}
+	defer backends.Close()
 
 	var pubKey []byte
 	if strings.TrimSpace(publisherKeyB64) != "" {
@@ -199,25 +244,13 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 		}
 	}
 
-	auth, err := buildAuthenticatorFromConfig(rtCfg, devHTTP, allowPriv)
+	auth, err := buildAuthenticatorFromConfig(rtCfg, backends.SessionStore, devHTTP, allowPriv)
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", err.Error())
 	}
 	sigVer, err := buildSignatureVerifierFromConfig(rtCfg)
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", err.Error())
-	}
-
-	var resLoader listener.ResourceLoader
-	if rtCfg.ResourceLoader != nil && strings.TrimSpace(rtCfg.ResourceLoader.Endpoint) != "" {
-		if err := validateEndpointURL(rtCfg.ResourceLoader.Endpoint, devHTTP, "resource_loader"); err != nil {
-			return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", err.Error())
-		}
-		resLoader = &httpResourceLoader{
-			endpoint: rtCfg.ResourceLoader.Endpoint,
-			token:    rtCfg.ResourceLoader.Token,
-			client:   buildSafeHTTPClient(allowPriv),
-		}
 	}
 
 	var drainDur, cbCooldown time.Duration
@@ -232,11 +265,21 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 		}
 	}
 
-	obs := observability.NewRecorder(stderr, subjectSalt)
-	var adminAuth lifecycle.AdminAuthenticator
-	if adminToken != "" {
-		adminAuth = lifecycle.SingleTokenAdmin(adminToken, "cli-admin")
+	var resLoader listener.ResourceLoader
+	if rtCfg.ResourceLoader != nil && strings.TrimSpace(rtCfg.ResourceLoader.Endpoint) != "" {
+		if err := validateEndpointURL(rtCfg.ResourceLoader.Endpoint, devHTTP, "resource_loader"); err != nil {
+			return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", err.Error())
+		}
+		resLoader = &httpResourceLoader{
+			endpoint: rtCfg.ResourceLoader.Endpoint,
+			token:    rtCfg.ResourceLoader.Token,
+			client:   buildSafeHTTPClient(allowPriv),
+			breaker:  newAdapterBreaker(rtCfg.CircuitBreakerFailures, cbCooldown),
+		}
 	}
+
+	obs := observability.NewRecorder(stderr, subjectSalt)
+	adminAuth := buildAdminAuthFromConfig(rtCfg, adminToken)
 
 	srv, err := listener.NewServer(listener.Config{
 		Bundle:              bundle,
@@ -248,20 +291,24 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 		PublisherPubKey:     pubKey,
 		Authenticator:       auth,
 		SignatureVerifier:   sigVer,
-		ReplayStore:         replayStore,
+		ReplayStore:         backends.ReplayStore,
+		RateLimiter:         backends.RateLimiter,
 		ResourceLoader:      resLoader,
 		TransportPool: transport.NewPool(transport.PoolConfig{
 			AllowPrivateInTests:    allowPriv,
 			CircuitBreakerFailures: rtCfg.CircuitBreakerFailures,
 			CircuitBreakerCooldown: cbCooldown,
 		}),
-		Observability:   obs,
-		SubjectSalt:     subjectSalt,
-		TrustedProxies:  trustedProxies,
-		DrainTimeout:    drainDur,
-		AdminListenAddr: adminAddr,
-		AdminTLSConfig:  adminTLSCfg,
-		AdminAuth:       adminAuth,
+		Observability:          obs,
+		SubjectSalt:            subjectSalt,
+		TrustedProxies:         trustedProxies,
+		DrainTimeout:           drainDur,
+		AdminListenAddr:        adminAddr,
+		AdminTLSConfig:         adminTLSCfg,
+		AdminAuth:              adminAuth,
+		AdminRequireClientCert: adminClientCA != "",
+		OTLPEndpoint:           otlpEndpoint,
+		OTLPClient:             buildSafeHTTPClient(allowPriv),
 	})
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-PRX-0014", err.Error())

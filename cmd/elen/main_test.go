@@ -2,11 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"elenktis/internal/version"
 )
@@ -234,3 +239,47 @@ func TestCLIProxyRuntimeConfigAndValidation(t *testing.T) {
 	}
 }
 
+func TestAdapterCircuitBreakerIntrospectionCacheAndAdminPrincipals(t *testing.T) {
+	var hits atomic.Int64
+	var failMode atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if failMode.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"active":true,"sub":"u-cached","role":"user","tenant":"t1"}`))
+	}))
+	defer ts.Close()
+
+	intro := newRemoteIntrospectorWithOptions(ts.URL, "adm-sec", true, 2, time.Minute, 5*time.Second)
+	id1, err := intro(context.Background(), "tok-1")
+	if err != nil || id1.Subject != "u-cached" {
+		t.Fatalf("first introspection failed: id=%+v err=%v", id1, err)
+	}
+	id2, err := intro(context.Background(), "tok-1")
+	if err != nil || id2.Subject != "u-cached" || hits.Load() != 1 {
+		t.Fatalf("expected cached introspection hit (hits=1), got hits=%d err=%v", hits.Load(), err)
+	}
+
+	failMode.Store(true)
+	_, _ = intro(context.Background(), "tok-uncached-1")
+	_, _ = intro(context.Background(), "tok-uncached-2")
+	prevHits := hits.Load()
+	if _, cbErr := intro(context.Background(), "tok-uncached-3"); cbErr == nil || hits.Load() != prevHits {
+		t.Fatalf("expected open circuit breaker to short-circuit without hitting backend (hits=%d vs %d)", hits.Load(), prevHits)
+	}
+
+	adm := buildAdminAuthFromConfig(&proxyRuntimeConfig{
+		AdminPrincipals: map[string]adminPrincipalJSON{
+			"ro-tok": {ID: "auditor", Role: "admin", Permissions: []string{"policy:read"}},
+		},
+	}, "rw-tok")
+	req := httptest.NewRequest(http.MethodGet, "/admin/policy/status", nil)
+	req.Header.Set("Authorization", "Bearer ro-tok")
+	gotID, err := adm.AuthenticateAdmin(req)
+	if err != nil || gotID.ID != "auditor" || gotID.HasPermission("policy:activate") {
+		t.Fatalf("unexpected RBAC admin identity: %+v err=%v", gotID, err)
+	}
+}

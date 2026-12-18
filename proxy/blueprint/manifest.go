@@ -125,6 +125,7 @@ type ReplaySpec struct {
 	NonceRequired bool   `json:"nonce_required"`
 	MaxAgeNs      int64  `json:"max_age_ns"`
 	ClockSkewNs   int64  `json:"clock_skew_ns"`
+	HasClockSkew  bool   `json:"has_clock_skew,omitempty"`
 	Store         string `json:"store"`
 }
 

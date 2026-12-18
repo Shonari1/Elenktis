@@ -86,10 +86,25 @@ export interface RouteCallInput {
   body?: Record<string, unknown>;
 }
 
+export interface RetryPolicy {
+  maxRetries?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  allowNonIdempotent?: boolean;
+}
+
+export interface ServerSentEvent {
+  event?: string;
+  id?: string;
+  data: string;
+  retry?: number;
+}
+
 export interface RequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   ttlSeconds?: number;
+  retry?: RetryPolicy | false;
 }
 
 export interface FrontmanResponse<T = unknown> {
@@ -109,7 +124,14 @@ export interface FrontmanClientConfig {
   baseUrl: string;
   manifest: PublicManifest;
   signer?: SessionSigner;
+  signerProvider?: () => SessionSigner | null | undefined | Promise<SessionSigner | null | undefined>;
+  onKeyRotationRequired?: (ctx: {
+    status: number;
+    code: string;
+    routeId: string;
+  }) => SessionSigner | null | undefined | Promise<SessionSigner | null | undefined>;
   getAuthToken?: () => string | null | undefined | Promise<string | null | undefined>;
+  retryPolicy?: RetryPolicy;
   fetch?: typeof fetch;
   defaultTimeoutMs?: number;
 }

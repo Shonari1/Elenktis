@@ -249,6 +249,9 @@ func (h *HTTPBackend) Ping(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if h.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+h.Token)
+	}
 	resp, err := cli.Do(req)
 	if err != nil {
 		return err

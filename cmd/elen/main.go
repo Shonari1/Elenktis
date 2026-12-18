@@ -42,6 +42,7 @@ var commandCatalog = []commandSpec{
 	{Name: "proxy validate", Usage: "elen proxy validate [path]", Summary: "Validate Request Proxy declarations and security rules", TargetStage: "Stage 10", Available: true},
 	{Name: "proxy build", Usage: "elen proxy build [path] [-o out]", Summary: "Compile proxy source to verified .elrp artifact and manifest", TargetStage: "Stage 10", Available: true},
 	{Name: "proxy run", Usage: "elen proxy run [path] [--dev-http]", Summary: "Start the Elenktis Request Proxy runtime", TargetStage: "Stage 11", Available: true},
+	{Name: "proxy state-server", Usage: "elen proxy state-server [--listen addr]", Summary: "Run shared replay, rate-limit, and session state server", TargetStage: "Stage 11", Available: true},
 	{Name: "proxy inspect", Usage: "elen proxy inspect <artifact.elrp>", Summary: "Inspect .elrp artifact metadata and blueprints", TargetStage: "Stage 10", Available: true},
 	{Name: "proxy test", Usage: "elen proxy test [path]", Summary: "Run proxy blueprint and security tests", TargetStage: "Stage 12", Available: true},
 	{Name: "version", Usage: "elen version", Summary: "Print Elenktis language, spec, and runtime versions", TargetStage: "Stage 0", Available: true},

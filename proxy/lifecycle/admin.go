@@ -5,8 +5,11 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"elenktis/proxy/observability"
 	"elenktis/runtime/errors"
@@ -89,10 +92,102 @@ func SingleTokenAdmin(token, adminID string) AdminAuthenticator {
 
 // AdminHandlerConfig wires an isolated operations/admin HTTP handler (Section 13.3).
 type AdminHandlerConfig struct {
-	Manager       *Manager
-	Observability *observability.Recorder
-	Authenticator AdminAuthenticator
-	MaxArtifact   int64
+	Manager           *Manager
+	Observability     *observability.Recorder
+	Authenticator     AdminAuthenticator
+	RequireClientCert bool
+	MaxAuthFailures   int
+	FailureWindow     time.Duration
+	MaxArtifact       int64
+}
+
+type authFailureLimiter struct {
+	mu          sync.Mutex
+	maxFailures int
+	window      time.Duration
+	entries     map[string][]time.Time
+}
+
+func newAuthFailureLimiter(maxFailures int, window time.Duration) *authFailureLimiter {
+	if maxFailures <= 0 {
+		maxFailures = 10
+	}
+	if window <= 0 {
+		window = time.Minute
+	}
+	return &authFailureLimiter{
+		maxFailures: maxFailures,
+		window:      window,
+		entries:     make(map[string][]time.Time),
+	}
+}
+
+func (l *authFailureLimiter) isBlocked(ip string, now time.Time) bool {
+	if l == nil || ip == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ts := pruneOlderThan(l.entries[ip], now.Add(-l.window))
+	if len(ts) == 0 {
+		delete(l.entries, ip)
+		return false
+	}
+	l.entries[ip] = ts
+	return len(ts) >= l.maxFailures
+}
+
+func (l *authFailureLimiter) recordFailure(ip string, now time.Time) {
+	if l == nil || ip == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.entries) >= 4096 {
+		cutoff := now.Add(-l.window)
+		for k, v := range l.entries {
+			pv := pruneOlderThan(v, cutoff)
+			if len(pv) == 0 {
+				delete(l.entries, k)
+			} else {
+				l.entries[k] = pv
+			}
+		}
+		if len(l.entries) >= 4096 {
+			for k := range l.entries {
+				delete(l.entries, k)
+				break
+			}
+		}
+	}
+	ts := pruneOlderThan(l.entries[ip], now.Add(-l.window))
+	l.entries[ip] = append(ts, now)
+}
+
+func (l *authFailureLimiter) reset(ip string) {
+	if l == nil || ip == "" {
+		return
+	}
+	l.mu.Lock()
+	delete(l.entries, ip)
+	l.mu.Unlock()
+}
+
+func pruneOlderThan(ts []time.Time, cutoff time.Time) []time.Time {
+	out := ts[:0]
+	for _, t := range ts {
+		if t.After(cutoff) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func clientIPFromAddr(remoteAddr string) string {
+	if h, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr)); err == nil && h != "" {
+		return h
+	}
+	return strings.TrimSpace(remoteAddr)
 }
 
 // NewAdminHandler creates an isolated HTTP handler for health, metrics, and authenticated policy controls.
@@ -107,6 +202,7 @@ func NewAdminHandler(cfg AdminHandlerConfig) http.Handler {
 	if maxArt <= 0 {
 		maxArt = 64 << 20
 	}
+	limiter := newAuthFailureLimiter(cfg.MaxAuthFailures, cfg.FailureWindow)
 
 	mux.Handle("/livez", obs.LivezHandler())
 	mux.Handle("/healthz", obs.LivezHandler())
@@ -118,7 +214,7 @@ func NewAdminHandler(cfg AdminHandlerConfig) http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if _, ok := authorizeAdmin(w, r, cfg.Authenticator, "policy:read"); !ok {
+		if _, ok := authorizeAdmin(w, r, cfg.Authenticator, limiter, cfg.RequireClientCert, "policy:read"); !ok {
 			return
 		}
 		snap := cfg.Manager.Active()
@@ -139,7 +235,7 @@ func NewAdminHandler(cfg AdminHandlerConfig) http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		id, ok := authorizeAdmin(w, r, cfg.Authenticator, "policy:activate")
+		id, ok := authorizeAdmin(w, r, cfg.Authenticator, limiter, cfg.RequireClientCert, "policy:activate")
 		if !ok {
 			return
 		}
@@ -166,7 +262,7 @@ func NewAdminHandler(cfg AdminHandlerConfig) http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		id, ok := authorizeAdmin(w, r, cfg.Authenticator, "policy:rollback")
+		id, ok := authorizeAdmin(w, r, cfg.Authenticator, limiter, cfg.RequireClientCert, "policy:rollback")
 		if !ok {
 			return
 		}
@@ -186,20 +282,37 @@ func NewAdminHandler(cfg AdminHandlerConfig) http.Handler {
 	return mux
 }
 
-func authorizeAdmin(w http.ResponseWriter, r *http.Request, auth AdminAuthenticator, perm string) (*AdminIdentity, bool) {
+func authorizeAdmin(w http.ResponseWriter, r *http.Request, auth AdminAuthenticator, limiter *authFailureLimiter, requireCert bool, perm string) (*AdminIdentity, bool) {
+	ip := clientIPFromAddr(r.RemoteAddr)
+	now := time.Now()
+	if limiter.isBlocked(ip, now) {
+		w.Header().Set("Retry-After", "60")
+		writeAdminJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many failed admin authentication attempts"})
+		return nil, false
+	}
+	if requireCert {
+		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
+			limiter.recordFailure(ip, now)
+			writeAdminJSON(w, http.StatusUnauthorized, map[string]string{"error": "verified admin client certificate required"})
+			return nil, false
+		}
+	}
 	if auth == nil {
 		writeAdminJSON(w, http.StatusUnauthorized, map[string]string{"error": "admin authentication required"})
 		return nil, false
 	}
 	id, err := auth.AuthenticateAdmin(r)
 	if err != nil || id == nil {
+		limiter.recordFailure(ip, now)
 		writeAdminJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return nil, false
 	}
 	if id.Role != "admin" || !id.HasPermission(perm) {
+		limiter.recordFailure(ip, now)
 		writeAdminJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return nil, false
 	}
+	limiter.reset(ip)
 	return id, true
 }
 

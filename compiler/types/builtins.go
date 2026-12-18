@@ -285,7 +285,7 @@ var StdlibFuncSchemes = map[string]map[string]*GenericFuncScheme{
 		"hmac_sha512": {Params: []Type{TypBytes, TypBytes}, Return: TypBytes},
 	},
 	"security.signature": {
-		"verify":        {Params: []Type{TypBytes, TypBytes, TypBytes}, Return: TypBool},
+		"verify":         {Params: []Type{TypBytes, TypBytes, TypBytes}, Return: TypBool},
 		"mldsa65_verify": {Params: []Type{TypBytes, TypBytes, TypBytes}, Return: TypBool},
 		"mldsa87_verify": {Params: []Type{TypBytes, TypBytes, TypBytes}, Return: TypBool},
 	},

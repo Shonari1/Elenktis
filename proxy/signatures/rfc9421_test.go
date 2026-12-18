@@ -70,3 +70,37 @@ func TestRFC9421SignatureVerificationAndTamperRejection(t *testing.T) {
 		t.Fatalf("expected expired signature rejection, got %v", err)
 	}
 }
+
+func TestRFC9421ZeroClockSkewHonored(t *testing.T) {
+	pub, priv, err := elcrypto.MLDSA65GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1700000000, 0)
+	id := &authentication.Identity{
+		ID:            "usr_1",
+		Subject:       "usr_1",
+		Authenticated: true,
+		SigningKey:    authentication.KeyMaterial{KeyID: "sess-1", Alg: "ml-dsa-65", MLDSA65Pub: pub},
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://edge.internal/v1/ping", nil)
+	req.Host = "edge.internal"
+	if err := SignHTTPRequest(req, nil, "ping.v1", "nonce-z", "sess-1", "ml-dsa-65", priv, nil, now, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit HasClockSkew=true and ClockSkewNs=0 rejects at now+11s (1s past expiry).
+	ver := NewVerifier(nil, func() time.Time { return now.Add(11 * time.Second) })
+	_, err = ver.Verify(VerifyInput{
+		Method:    http.MethodGet,
+		Authority: "edge.internal",
+		TargetURI: "/v1/ping",
+		Headers:   req.Header,
+		RouteID:   "ping.v1",
+		Replay:    &blueprint.ReplaySpec{Enabled: true, HasClockSkew: true, ClockSkewNs: 0},
+		Identity:  id,
+	})
+	if err == nil || !strings.Contains(err.Error(), "ELEN_PROXY_SIGNATURE_INVALID") {
+		t.Fatalf("expected strict 0s clock_skew expiration failure, got %v", err)
+	}
+}

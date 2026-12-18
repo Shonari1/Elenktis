@@ -8,8 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"elenktis/runtime/errors"
@@ -39,94 +39,6 @@ type Identity struct {
 	SigningKey    KeyMaterial
 }
 
-// SessionRecord maps an active session token to its authenticated Identity and PoP key.
-type SessionRecord struct {
-	Identity  Identity
-	ExpiresAt time.Time
-}
-
-// SessionStore stores bounded active PoP sessions in memory with expiry cleanup.
-type SessionStore struct {
-	mu         sync.RWMutex
-	maxEntries int
-	sessions   map[string]SessionRecord
-}
-
-// NewSessionStore creates a thread-safe bounded session registry.
-func NewSessionStore() *SessionStore {
-	return NewBoundedSessionStore(100000)
-}
-
-// NewBoundedSessionStore creates a thread-safe session registry bounded to maxEntries.
-func NewBoundedSessionStore(maxEntries int) *SessionStore {
-	if maxEntries <= 0 {
-		maxEntries = 100000
-	}
-	return &SessionStore{
-		maxEntries: maxEntries,
-		sessions:   make(map[string]SessionRecord),
-	}
-}
-
-// Put registers or updates a session token with expiration and identity binding.
-func (s *SessionStore) Put(token string, rec SessionRecord) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.maxEntries <= 0 {
-		s.maxEntries = 100000
-	}
-	if _, exists := s.sessions[token]; !exists && len(s.sessions) >= s.maxEntries {
-		now := time.Now()
-		for k, v := range s.sessions {
-			if !v.ExpiresAt.IsZero() && now.After(v.ExpiresAt) {
-				delete(s.sessions, k)
-			}
-		}
-		if len(s.sessions) >= s.maxEntries {
-			var oldestKey string
-			var oldestExp time.Time
-			first := true
-			checked := 0
-			for k, v := range s.sessions {
-				if first || (!v.ExpiresAt.IsZero() && (oldestExp.IsZero() || v.ExpiresAt.Before(oldestExp))) {
-					oldestKey = k
-					oldestExp = v.ExpiresAt
-					first = false
-				}
-				checked++
-				if checked >= 64 {
-					break
-				}
-			}
-			if oldestKey != "" {
-				delete(s.sessions, oldestKey)
-			}
-		}
-	}
-	s.sessions[token] = rec
-}
-
-// Lookup returns a valid non-expired session record.
-func (s *SessionStore) Lookup(token string, now time.Time) (SessionRecord, bool) {
-	s.mu.RLock()
-	rec, ok := s.sessions[token]
-	s.mu.RUnlock()
-	if !ok {
-		return SessionRecord{}, false
-	}
-	if !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt) {
-		return SessionRecord{}, false
-	}
-	return rec, true
-}
-
-// Delete removes a session token (e.g. logout/revocation).
-func (s *SessionStore) Delete(token string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.sessions, token)
-}
-
 // JWTConfig configures post-quantum asymmetric/HMAC JWT validation with an explicit algorithm allowlist.
 type JWTConfig struct {
 	AllowedAlgs map[string]bool
@@ -143,10 +55,11 @@ type IntrospectorFunc func(ctx context.Context, token string) (*Identity, error)
 
 // Config configures proxy authentication adapters.
 type Config struct {
-	JWT          *JWTConfig
-	Sessions     *SessionStore
-	Introspector IntrospectorFunc
-	NowFunc      func() time.Time
+	JWT            *JWTConfig
+	Sessions       *SessionStore
+	Introspector   IntrospectorFunc
+	AllowedOrigins []string
+	NowFunc        func() time.Time
 }
 
 // Authenticator enforces mode-specific authentication and produces immutable Identity values.
@@ -178,11 +91,19 @@ func (a *Authenticator) Authenticate(ctx context.Context, mode string, r *http.R
 		}
 		return a.verifyJWT(tok, now)
 	case "session":
-		tok, ok := extractSessionToken(r)
+		tok, fromCookie, ok := extractSessionTokenWithSource(r)
 		if !ok {
 			return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "missing session token")
 		}
-		rec, found := a.cfg.Sessions.Lookup(tok, now)
+		if fromCookie && isStateChangingMethod(r.Method) {
+			if err := verifyCookieOrigin(r, a.cfg.AllowedOrigins); err != nil {
+				return nil, err
+			}
+		}
+		rec, found, err := a.cfg.Sessions.LookupContext(ctx, tok, now)
+		if err != nil {
+			return nil, err
+		}
 		if !found {
 			return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "invalid or expired session")
 		}
@@ -353,17 +274,48 @@ func extractBearerToken(r *http.Request) (string, bool) {
 	return tok, tok != ""
 }
 
-func extractSessionToken(r *http.Request) (string, bool) {
+func extractSessionTokenWithSource(r *http.Request) (string, bool, bool) {
 	if tok, ok := extractBearerToken(r); ok {
-		return tok, true
+		return tok, false, true
 	}
 	if h := strings.TrimSpace(r.Header.Get("X-Elenktis-Session")); h != "" {
-		return h, true
+		return h, false, true
 	}
 	if c, err := r.Cookie("elenktis_session"); err == nil && strings.TrimSpace(c.Value) != "" {
-		return strings.TrimSpace(c.Value), true
+		return strings.TrimSpace(c.Value), true, true
 	}
-	return "", false
+	return "", false, false
+}
+
+func isStateChangingMethod(m string) bool {
+	switch strings.ToUpper(strings.TrimSpace(m)) {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
+}
+
+func verifyCookieOrigin(r *http.Request, allowedOrigins []string) error {
+	rawOrigin := strings.TrimSpace(r.Header.Get("Origin"))
+	if rawOrigin == "" {
+		rawOrigin = strings.TrimSpace(r.Header.Get("Referer"))
+	}
+	if rawOrigin == "" || strings.EqualFold(rawOrigin, "null") {
+		return errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "cookie-authenticated mutation requires matching Origin")
+	}
+	u, err := url.Parse(rawOrigin)
+	if err != nil || u.Host == "" {
+		return errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "malformed Origin for cookie session")
+	}
+	if strings.EqualFold(u.Host, r.Host) {
+		return nil
+	}
+	for _, allowed := range allowedOrigins {
+		if strings.EqualFold(strings.TrimRight(strings.TrimSpace(allowed), "/"), u.Scheme+"://"+u.Host) {
+			return nil
+		}
+	}
+	return errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "cross-origin cookie mutation rejected")
 }
 
 func numClaim(v any) (int64, bool) {

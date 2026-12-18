@@ -1,12 +1,24 @@
 import { signRfc9421Request } from "./rfc9421.ts";
 import {
+  buildRequestAbortSignal,
+  computeRetryDelay,
+  isTransientStatus,
+  parseErrorResponse,
+  parseSuccessResponse,
+  readSSEStream,
+  sleepWithAbort,
+} from "./transport.ts";
+import {
   FrontmanError,
   type FrontmanClientConfig,
   type FrontmanResponse,
   type PublicManifest,
   type PublicRoute,
   type RequestOptions,
+  type RetryPolicy,
   type RouteCallInput,
+  type ServerSentEvent,
+  type SessionSigner,
   type ValidationIssue,
 } from "./types.ts";
 import {
@@ -20,6 +32,8 @@ export type RouteInvoker<TRes = unknown> = (
   options?: RequestOptions,
 ) => Promise<FrontmanResponse<TRes>>;
 
+const IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
 export class FrontmanClient {
   readonly manifest: PublicManifest;
   readonly baseUrl: string;
@@ -29,11 +43,13 @@ export class FrontmanClient {
   private readonly config: FrontmanClientConfig;
   private readonly fetchImpl: typeof fetch;
   private readonly defaultTimeoutMs: number;
+  private activeSigner: SessionSigner | undefined;
 
   constructor(config: FrontmanClientConfig) {
     this.manifest = assertPublicManifest(config.manifest);
     this.baseUrl = config.baseUrl.replace(/\/+$/g, "");
     this.config = config;
+    this.activeSigner = config.signer;
     this.fetchImpl = config.fetch ?? globalThis.fetch;
     if (!this.fetchImpl) {
       throw new FrontmanError("ELEN_FRONTMAN_FETCH_UNAVAILABLE", "fetch implementation is required", 500);
@@ -66,6 +82,107 @@ export class FrontmanClient {
     input: RouteCallInput = {},
     options: RequestOptions = {},
   ): Promise<FrontmanResponse<TRes>> {
+    const prepared = this.prepareRouteRequest(routeIdOrName, input);
+    const retryCfg = this.resolveRetryPolicy(prepared.route, options.retry);
+    let rotationAttempted = false;
+
+    for (let attempt = 0; ; attempt++) {
+      const { url, headers, bodyBytes } = await this.materializeSignedRequest(prepared, options, false);
+      const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
+      if (options.signal?.aborted) {
+        throw new FrontmanError("ELEN_FRONTMAN_ABORTED", "request aborted by caller", 499);
+      }
+      const { signal, cleanup } = buildRequestAbortSignal(options.signal, timeoutMs);
+      try {
+        if (signal.aborted) {
+          throw new FrontmanError("ELEN_FRONTMAN_ABORTED", "request aborted", 499);
+        }
+        const resp = await this.fetchImpl(url, {
+          method: prepared.route.method,
+          headers: { ...headers },
+          body: bodyBytes ? new Uint8Array(bodyBytes) : undefined,
+          signal,
+        });
+        if (!resp.ok) {
+          const err = await parseErrorResponse(resp);
+          if (
+            !rotationAttempted &&
+            this.config.onKeyRotationRequired &&
+            (err.status === 401 || err.code === "ELEN_PROXY_SIGNATURE_INVALID")
+          ) {
+            const rotated = await this.config.onKeyRotationRequired({
+              status: err.status,
+              code: err.code,
+              routeId: prepared.route.id,
+            });
+            if (rotated) {
+              this.activeSigner = rotated;
+              rotationAttempted = true;
+              continue;
+            }
+          }
+          if (attempt < retryCfg.maxRetries && isTransientStatus(err.status)) {
+            await sleepWithAbort(computeRetryDelay(resp, retryCfg, attempt), options.signal);
+            continue;
+          }
+          throw err;
+        }
+        return await parseSuccessResponse<TRes>(resp);
+      } catch (err) {
+        if (err instanceof FrontmanError) throw err;
+        if (attempt < retryCfg.maxRetries) {
+          await sleepWithAbort(computeRetryDelay(undefined, retryCfg, attempt), options.signal);
+          continue;
+        }
+        throw new FrontmanError(
+          "ELEN_FRONTMAN_NETWORK_ERROR",
+          err instanceof Error ? err.message : "request failed",
+          0,
+        );
+      } finally {
+        cleanup();
+      }
+    }
+  }
+
+  async *streamRoute(
+    routeIdOrName: string,
+    input: RouteCallInput = {},
+    options: RequestOptions = {},
+  ): AsyncGenerator<ServerSentEvent> {
+    const prepared = this.prepareRouteRequest(routeIdOrName, input);
+    const { url, headers, bodyBytes } = await this.materializeSignedRequest(prepared, options, true);
+    const timeoutMs = options.timeoutMs ?? 0;
+    const { signal, cleanup } = buildRequestAbortSignal(options.signal, timeoutMs);
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const resp = await this.fetchImpl(url, {
+        method: prepared.route.method,
+        headers: { ...headers },
+        body: bodyBytes ? new Uint8Array(bodyBytes) : undefined,
+        signal,
+      });
+      if (!resp.ok) {
+        throw await parseErrorResponse(resp);
+      }
+      if (!resp.body) {
+        return;
+      }
+      reader = resp.body.getReader();
+      yield* readSSEStream(reader);
+    } finally {
+      if (reader) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore close errors during abort/shutdown.
+        }
+      }
+      cleanup();
+    }
+  }
+
+  private prepareRouteRequest(routeIdOrName: string, input: RouteCallInput) {
     const route = this.getRoute(routeIdOrName);
     const issues: ValidationIssue[] = validateRouteInput(route, input);
     const target = buildCanonicalTarget(route, input, issues);
@@ -78,14 +195,35 @@ export class FrontmanClient {
         issues,
       );
     }
+    return { route, input, url: `${this.baseUrl}${target.targetUri}` };
+  }
 
+  private async resolveSigner(): Promise<SessionSigner | undefined> {
+    if (this.config.signerProvider) {
+      const provided = await this.config.signerProvider();
+      if (provided) {
+        this.activeSigner = provided;
+        return provided;
+      }
+    }
+    return this.activeSigner ?? this.config.signer;
+  }
+
+  private async materializeSignedRequest(
+    prepared: { route: PublicRoute; input: RouteCallInput; url: string },
+    options: RequestOptions,
+    isStream: boolean,
+  ): Promise<{ url: string; headers: Readonly<Record<string, string>>; bodyBytes?: Uint8Array }> {
+    const { route, input, url } = prepared;
     const headers: Record<string, string> = {};
     if (input.headers) {
       for (const [k, v] of Object.entries(input.headers)) {
         if (v !== undefined) headers[k] = v;
       }
     }
-
+    if (isStream && !hasHeaderCaseInsensitive(headers, "accept")) {
+      headers["Accept"] = "text/event-stream";
+    }
     if (route.authentication !== "none") {
       const token = await this.config.getAuthToken?.();
       if (!token) {
@@ -103,19 +241,15 @@ export class FrontmanClient {
     let bodyBytes: Uint8Array | undefined;
     const hasBodyFields = (route.body?.length ?? 0) > 0;
     if (input.body !== undefined || hasBodyFields) {
-      const jsonStr = JSON.stringify(input.body ?? {});
-      bodyBytes = new TextEncoder().encode(jsonStr);
+      bodyBytes = new TextEncoder().encode(JSON.stringify(input.body ?? {}));
       if (!hasHeaderCaseInsensitive(headers, "content-type")) {
         headers["Content-Type"] = route.content_type || "application/json";
       }
     }
 
-    const url = `${this.baseUrl}${target.targetUri}`;
-    let finalHeaders: Readonly<Record<string, string>> = headers;
-    let finalBody: Uint8Array | undefined = bodyBytes;
-
+    const signer = await this.resolveSigner();
     const needsSig = route.signature === "required";
-    if (needsSig && !this.config.signer) {
+    if (needsSig && !signer) {
       throw new FrontmanError(
         "ELEN_FRONTMAN_SIGNER_MISSING",
         `route ${route.id} requires RFC 9421 request signature`,
@@ -123,7 +257,7 @@ export class FrontmanClient {
       );
     }
 
-    if (this.config.signer && (needsSig || route.signature !== "disabled")) {
+    if (signer && (needsSig || route.signature !== "disabled")) {
       const signed = await signRfc9421Request({
         method: route.method,
         url,
@@ -132,42 +266,28 @@ export class FrontmanClient {
         headers,
         bodyBytes,
         ttlSeconds: options.ttlSeconds ?? 30,
-        signer: this.config.signer,
+        signer,
       });
-      finalHeaders = signed.headers;
-      finalBody = signed.bodyBytes;
-    } else {
-      headers["X-Elenktis-Request-Id"] = route.id;
-      finalHeaders = Object.freeze({ ...headers });
+      return { url, headers: signed.headers, bodyBytes: signed.bodyBytes };
     }
+    headers["X-Elenktis-Request-Id"] = route.id;
+    return { url, headers: Object.freeze({ ...headers }), bodyBytes };
+  }
 
-    const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
-    if (options.signal?.aborted) {
-      throw new FrontmanError("ELEN_FRONTMAN_ABORTED", "request aborted by caller", 499);
+  private resolveRetryPolicy(route: PublicRoute, opt: RetryPolicy | false | undefined): Required<RetryPolicy> {
+    if (opt === false) {
+      return { maxRetries: 0, baseDelayMs: 0, maxDelayMs: 0, allowNonIdempotent: false };
     }
-    const { signal, cleanup } = buildRequestAbortSignal(options.signal, timeoutMs);
-    try {
-      if (signal.aborted) {
-        throw new FrontmanError("ELEN_FRONTMAN_ABORTED", "request aborted", 499);
-      }
-      const bodyInit = finalBody ? new Uint8Array(finalBody) : undefined;
-      const resp = await this.fetchImpl(url, {
-        method: route.method,
-        headers: { ...finalHeaders },
-        body: bodyInit,
-        signal,
-      });
-      return await parseResponse<TRes>(resp);
-    } catch (err) {
-      if (err instanceof FrontmanError) throw err;
-      throw new FrontmanError(
-        "ELEN_FRONTMAN_NETWORK_ERROR",
-        err instanceof Error ? err.message : "request failed",
-        0,
-      );
-    } finally {
-      cleanup();
-    }
+    const merged = opt ?? this.config.retryPolicy;
+    const maxRetries = Math.max(0, merged?.maxRetries ?? 0);
+    const allowNonIdempotent = Boolean(merged?.allowNonIdempotent);
+    const isIdempotent = IDEMPOTENT_METHODS.has(route.method.toUpperCase());
+    return {
+      maxRetries: isIdempotent || allowNonIdempotent ? maxRetries : 0,
+      baseDelayMs: merged?.baseDelayMs ?? 150,
+      maxDelayMs: merged?.maxDelayMs ?? 2000,
+      allowNonIdempotent,
+    };
   }
 }
 
@@ -175,72 +295,7 @@ export function createFrontman(config: FrontmanClientConfig): FrontmanClient {
   return new FrontmanClient(config);
 }
 
-async function parseResponse<TRes>(resp: Response): Promise<FrontmanResponse<TRes>> {
-  const reqId = resp.headers.get("X-Elenktis-Request-Id") ?? "";
-  const ct = resp.headers.get("Content-Type") ?? "";
-  let parsed: unknown = null;
-  if (ct.includes("application/json")) {
-    const rawText = await resp.text();
-    if (rawText.trim().length > 0) {
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        parsed = rawText;
-      }
-    }
-  } else {
-    parsed = await resp.text();
-  }
-
-  if (!resp.ok) {
-    const env = (parsed && typeof parsed === "object" ? parsed : {}) as Record<string, unknown>;
-    const code = typeof env.code === "string" ? env.code : `HTTP_${resp.status}`;
-    const msg = typeof env.message === "string" ? env.message : `request failed with status ${resp.status}`;
-    const errReqId = typeof env.request_id === "string" ? env.request_id : reqId;
-    throw new FrontmanError(code, msg, resp.status, errReqId);
-  }
-
-  return {
-    status: resp.status,
-    headers: resp.headers,
-    requestId: reqId,
-    data: parsed as TRes,
-  };
-}
-
 function hasHeaderCaseInsensitive(headers: Record<string, string>, name: string): boolean {
   const lower = name.toLowerCase();
   return Object.keys(headers).some((k) => k.toLowerCase() === lower);
-}
-
-function buildRequestAbortSignal(
-  userSignal: AbortSignal | undefined,
-  timeoutMs: number,
-): { signal: AbortSignal; cleanup: () => void } {
-  const ctrl = new AbortController();
-  const cleanups: Array<() => void> = [];
-
-  if (userSignal) {
-    if (userSignal.aborted) {
-      ctrl.abort(userSignal.reason);
-    } else {
-      const onAbort = () => ctrl.abort(userSignal.reason);
-      userSignal.addEventListener("abort", onAbort, { once: true });
-      cleanups.push(() => userSignal.removeEventListener("abort", onAbort));
-    }
-  }
-
-  if (timeoutMs > 0) {
-    const timer = setTimeout(() => {
-      ctrl.abort(new FrontmanError("ELEN_FRONTMAN_TIMEOUT", `request timed out after ${timeoutMs}ms`, 408));
-    }, timeoutMs);
-    cleanups.push(() => clearTimeout(timer));
-  }
-
-  return {
-    signal: ctrl.signal,
-    cleanup: () => {
-      for (const fn of cleanups) fn();
-    },
-  };
 }

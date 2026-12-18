@@ -27,6 +27,10 @@ func TestStage14FrontmanSDKLiveGoProxyIntegration(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not available in PATH")
 	}
+	tsxPath := filepath.Join(root, "node_modules", ".bin", "tsx")
+	if _, err := os.Stat(tsxPath); err != nil {
+		t.Skipf("node_modules/.bin/tsx not installed (%v)", err)
+	}
 
 	var backendHits atomic.Int64
 	var lastForwardedBody atomic.Value
@@ -304,7 +308,7 @@ main().catch((err) => {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command(filepath.Join(root, "node_modules", ".bin", "tsx"), driverPath)
+	cmd := exec.Command(tsxPath, driverPath)
 	cmd.Dir = root
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Frontman live Node driver failed: %v\n%s", err, string(out))

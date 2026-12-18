@@ -14,7 +14,7 @@ import (
 
 func cmdProxy(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	if len(args) == 0 {
-		return emitUsageError(stderr, jsonMode, "proxy", "missing subcommand for 'proxy' (expected validate, build, run, inspect, or test)")
+		return emitUsageError(stderr, jsonMode, "proxy", "missing subcommand for 'proxy' (expected validate, build, run, state-server, inspect, or test)")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -27,6 +27,8 @@ func cmdProxy(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 		return cmdProxyInspect(rest, stdout, stderr, jsonMode)
 	case "run":
 		return cmdProxyRun(rest, stdout, stderr, jsonMode)
+	case "state-server", "replay-server":
+		return cmdProxyStateServer(rest, stdout, stderr, jsonMode)
 	case "test":
 		return cmdProxyTest(rest, stdout, stderr, jsonMode)
 	default:

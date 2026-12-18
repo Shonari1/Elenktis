@@ -42,10 +42,19 @@ type ForwardRequest struct {
 	Authenticated bool
 }
 
+// StreamResult holds either a buffered sanitized response or a live SSE stream handle.
+type StreamResult struct {
+	Buffered *response.UpstreamResponse
+	Stream   *http.Response
+	Headers  http.Header
+	Release  func()
+}
+
 type poolEntry struct {
-	dest    *backend.Destination
-	client  *http.Client
-	breaker *circuitBreaker
+	dest         *backend.Destination
+	client       *http.Client
+	streamClient *http.Client
+	breaker      *circuitBreaker
 }
 
 // PoolStats reports live upstream pool concurrency and capacity.
@@ -98,10 +107,7 @@ func (p *Pool) Forward(ctx context.Context, dest *backend.Destination, req *Forw
 		ctx = context.Background()
 	}
 
-	nowFn := p.cfg.NowFunc
-	if nowFn == nil {
-		nowFn = time.Now
-	}
+	nowFn := p.nowFunc()
 	entry := p.getOrCreate(dest)
 	if !entry.breaker.allow(nowFn()) {
 		return nil, errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "upstream circuit breaker open")
@@ -110,12 +116,92 @@ func (p *Pool) Forward(ctx context.Context, dest *backend.Destination, req *Forw
 	rctx, cancel := context.WithTimeout(ctx, dest.RequestTimeout)
 	defer cancel()
 
+	httpReq, err := buildHTTPRequest(rctx, dest, req)
+	if err != nil {
+		return nil, err
+	}
+
+	p.inFlight.Add(1)
+	defer p.inFlight.Add(-1)
+
+	resp, err := entry.client.Do(httpReq)
+	if err != nil {
+		entry.breaker.recordFailure(nowFn())
+		return nil, classifyTransportErr(err)
+	}
+	entry.breaker.recordSuccess()
+	return response.ReadAndSanitize(resp, maxRespBytes, req.Authenticated)
+}
+
+// ForwardOrStream executes a verified upstream request, returning either a buffered response or live SSE stream.
+func (p *Pool) ForwardOrStream(ctx context.Context, dest *backend.Destination, req *ForwardRequest, maxRespBytes uint64) (*StreamResult, error) {
+	if p == nil || dest == nil || req == nil {
+		return nil, errors.New(errors.CodeBadUpstream, errors.StatusBadUpstream, "invalid transport request")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	nowFn := p.nowFunc()
+	entry := p.getOrCreate(dest)
+	if !entry.breaker.allow(nowFn()) {
+		return nil, errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "upstream circuit breaker open")
+	}
+
+	httpReq, err := buildHTTPRequest(ctx, dest, req)
+	if err != nil {
+		return nil, err
+	}
+
+	p.inFlight.Add(1)
+	resp, err := entry.streamClient.Do(httpReq)
+	if err != nil {
+		p.inFlight.Add(-1)
+		entry.breaker.recordFailure(nowFn())
+		return nil, classifyTransportErr(err)
+	}
+	entry.breaker.recordSuccess()
+
+	if response.IsStreamingResponse(resp) {
+		return &StreamResult{
+			Stream:  resp,
+			Headers: response.SanitizeHeaders(resp, req.Authenticated),
+			Release: func() { p.inFlight.Add(-1) },
+		}, nil
+	}
+	defer p.inFlight.Add(-1)
+	up, err := response.ReadAndSanitize(resp, maxRespBytes, req.Authenticated)
+	if err != nil {
+		return nil, err
+	}
+	return &StreamResult{Buffered: up}, nil
+}
+
+// Close releases all idle pooled connections on shutdown.
+func (p *Pool) Close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, entry := range p.clients {
+		entry.client.CloseIdleConnections()
+	}
+}
+
+func (p *Pool) nowFunc() func() time.Time {
+	if p != nil && p.cfg.NowFunc != nil {
+		return p.cfg.NowFunc
+	}
+	return time.Now
+}
+
+func buildHTTPRequest(ctx context.Context, dest *backend.Destination, req *ForwardRequest) (*http.Request, error) {
 	targetURL := backend.BuildUpstreamURL(dest, req.CanonicalPath, req.RawQuery)
 	var bodyReader io.Reader
 	if len(req.Body) > 0 {
 		bodyReader = bytes.NewReader(req.Body)
 	}
-	httpReq, err := http.NewRequestWithContext(rctx, req.Method, targetURL, bodyReader)
+	httpReq, err := http.NewRequestWithContext(ctx, req.Method, targetURL, bodyReader)
 	if err != nil {
 		return nil, errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "invalid upstream request").WithCause(err)
 	}
@@ -134,33 +220,15 @@ func (p *Pool) Forward(ctx context.Context, dest *backend.Destination, req *Forw
 	if req.Authenticated && req.SubjectID != "" {
 		httpReq.Header.Set("X-Elenktis-Subject", req.SubjectID)
 	}
-
-	p.inFlight.Add(1)
-	defer p.inFlight.Add(-1)
-
-	resp, err := entry.client.Do(httpReq)
-	if err != nil {
-		entry.breaker.recordFailure(nowFn())
-		var netErr net.Error
-		if stderrors.Is(err, context.DeadlineExceeded) || (stderrors.As(err, &netErr) && netErr.Timeout()) {
-			return nil, errors.New(errors.CodeUpstreamTimeout, errors.StatusUpstreamTimeout, "upstream backend timed out").WithCause(err)
-		}
-		return nil, errors.New(errors.CodeBadUpstream, errors.StatusBadUpstream, "upstream backend unavailable").WithCause(err)
-	}
-	entry.breaker.recordSuccess()
-	return response.ReadAndSanitize(resp, maxRespBytes, req.Authenticated)
+	return httpReq, nil
 }
 
-// Close releases all idle pooled connections on shutdown.
-func (p *Pool) Close() {
-	if p == nil {
-		return
+func classifyTransportErr(err error) error {
+	var netErr net.Error
+	if stderrors.Is(err, context.DeadlineExceeded) || (stderrors.As(err, &netErr) && netErr.Timeout()) {
+		return errors.New(errors.CodeUpstreamTimeout, errors.StatusUpstreamTimeout, "upstream backend timed out").WithCause(err)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, entry := range p.clients {
-		entry.client.CloseIdleConnections()
-	}
+	return errors.New(errors.CodeBadUpstream, errors.StatusBadUpstream, "upstream backend unavailable").WithCause(err)
 }
 
 func (p *Pool) getOrCreate(dest *backend.Destination) *poolEntry {
@@ -192,23 +260,23 @@ func (p *Pool) getOrCreate(dest *backend.Destination) *poolEntry {
 			return backend.SafeDialPinned(ctx, netw, addr, dest)
 		},
 		TLSClientConfig:       tlsCfg.GoTLSConfig(),
+		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   dest.ConnectTimeout,
 		ResponseHeaderTimeout: dest.RequestTimeout,
+		MaxIdleConns:          256,
 		MaxConnsPerHost:       dest.MaxConnections,
 		MaxIdleConnsPerHost:   minInt(dest.MaxConnections, 32),
+		IdleConnTimeout:       90 * time.Second,
 		DisableCompression:    false,
 	}
-	cli := &http.Client{
-		Transport: tr,
-		Timeout:   dest.RequestTimeout,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	noRedirects := func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	e := &poolEntry{
-		dest:    dest,
-		client:  cli,
-		breaker: newCircuitBreaker(p.cfg.CircuitBreakerFailures, p.cfg.CircuitBreakerCooldown),
+		dest:         dest,
+		client:       &http.Client{Transport: tr, Timeout: dest.RequestTimeout, CheckRedirect: noRedirects},
+		streamClient: &http.Client{Transport: tr, CheckRedirect: noRedirects},
+		breaker:      newCircuitBreaker(p.cfg.CircuitBreakerFailures, p.cfg.CircuitBreakerCooldown),
 	}
 	p.clients[key] = e
 	return e

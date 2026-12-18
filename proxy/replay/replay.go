@@ -51,15 +51,26 @@ func NewMemoryStore(maxEntries int, nowFunc func() time.Time) *MemoryStore {
 }
 
 // Consume atomically records scope+nonce if unused, returning 409 on replay or 503 if saturated.
-func (s *MemoryStore) Consume(_ context.Context, scope, nonce string, ttl time.Duration) error {
+func (s *MemoryStore) Consume(ctx context.Context, scope, nonce string, ttl time.Duration) error {
 	if nonce == "" {
 		return errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "missing required replay nonce")
 	}
+	existed, err := s.PutIfAbsent(ctx, scope+"\x00"+nonce, ttl)
+	if err != nil {
+		return err
+	}
+	if existed {
+		return errors.New(errors.CodeReplayDetected, errors.StatusReplayOrIdempotency, "replayed request nonce rejected")
+	}
+	return nil
+}
+
+// PutIfAbsent atomically claims key in memory if absent or expired, returning existed=true if already active.
+func (s *MemoryStore) PutIfAbsent(_ context.Context, key string, ttl time.Duration) (bool, error) {
 	if ttl <= 0 {
 		ttl = 60 * time.Second
 	}
 	now := s.nowFunc()
-	key := scope + "\x00" + nonce
 
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(key))
@@ -69,9 +80,8 @@ func (s *MemoryStore) Consume(_ context.Context, scope, nonce string, ttl time.D
 	defer sh.mu.Unlock()
 
 	if exp, exists := sh.entries[key]; exists && now.Before(exp) {
-		return errors.New(errors.CodeReplayDetected, errors.StatusReplayOrIdempotency, "replayed request nonce rejected")
+		return true, nil
 	}
-
 	if len(sh.entries) >= s.maxPerShard {
 		for k, exp := range sh.entries {
 			if !now.Before(exp) {
@@ -79,12 +89,11 @@ func (s *MemoryStore) Consume(_ context.Context, scope, nonce string, ttl time.D
 			}
 		}
 		if len(sh.entries) >= s.maxPerShard {
-			return errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "replay protection store saturated")
+			return false, errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "replay protection store saturated")
 		}
 	}
-
 	sh.entries[key] = now.Add(ttl)
-	return nil
+	return false, nil
 }
 
 // DistributedBackend models an atomic shared put_if_absent KV backend.

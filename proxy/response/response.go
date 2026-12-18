@@ -1,6 +1,7 @@
 package response
 
 import (
+	"context"
 	"encoding/json"
 	stderrors "errors"
 	"io"
@@ -31,6 +32,40 @@ var strippedResponseHeaders = map[string]bool{
 	"x-powered-by":        true,
 }
 
+// IsStreamingResponse returns true for Server-Sent Events (text/event-stream) responses.
+func IsStreamingResponse(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	return strings.HasPrefix(ct, "text/event-stream")
+}
+
+// SanitizeHeaders clones upstream response headers with hop-by-hop and internal headers stripped.
+func SanitizeHeaders(resp *http.Response, authenticated bool) http.Header {
+	connDrop := make(map[string]bool)
+	for _, v := range resp.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if t := strings.ToLower(strings.TrimSpace(tok)); t != "" {
+				connDrop[t] = true
+			}
+		}
+	}
+	clean := make(http.Header, len(resp.Header)+3)
+	for k, vals := range resp.Header {
+		lk := strings.ToLower(k)
+		if strippedResponseHeaders[lk] || connDrop[lk] || strings.HasPrefix(lk, "x-elenktis-internal-") {
+			continue
+		}
+		clean[k] = append([]string(nil), vals...)
+	}
+	clean.Set("X-Content-Type-Options", "nosniff")
+	if authenticated && clean.Get("Cache-Control") == "" {
+		clean.Set("Cache-Control", "no-store")
+	}
+	return clean
+}
+
 // ReadAndSanitize reads up to maxBytes of upstream response body and strips unsafe headers.
 func ReadAndSanitize(resp *http.Response, maxBytes uint64, authenticated bool) (*UpstreamResponse, error) {
 	if resp == nil {
@@ -53,31 +88,9 @@ func ReadAndSanitize(resp *http.Response, maxBytes uint64, authenticated bool) (
 		return nil, errors.New(errors.CodeBadUpstream, errors.StatusBadUpstream, "upstream response exceeds size limit")
 	}
 
-	connDrop := make(map[string]bool)
-	for _, v := range resp.Header.Values("Connection") {
-		for _, tok := range strings.Split(v, ",") {
-			if t := strings.ToLower(strings.TrimSpace(tok)); t != "" {
-				connDrop[t] = true
-			}
-		}
-	}
-
-	clean := make(http.Header, len(resp.Header)+2)
-	for k, vals := range resp.Header {
-		lk := strings.ToLower(k)
-		if strippedResponseHeaders[lk] || connDrop[lk] || strings.HasPrefix(lk, "x-elenktis-internal-") {
-			continue
-		}
-		clean[k] = append([]string(nil), vals...)
-	}
-	clean.Set("X-Content-Type-Options", "nosniff")
-	if authenticated && clean.Get("Cache-Control") == "" {
-		clean.Set("Cache-Control", "no-store")
-	}
-
 	return &UpstreamResponse{
 		StatusCode: resp.StatusCode,
-		Headers:    clean,
+		Headers:    SanitizeHeaders(resp, authenticated),
 		Body:       body,
 	}, nil
 }
@@ -99,6 +112,59 @@ func WriteUpstream(w http.ResponseWriter, up *UpstreamResponse, requestID string
 	w.WriteHeader(up.StatusCode)
 	if len(up.Body) > 0 {
 		_, _ = w.Write(up.Body)
+	}
+}
+
+// WriteStreaming relays sanitized SSE/streaming chunks while flushing incrementally within maxBytes.
+func WriteStreaming(ctx context.Context, w http.ResponseWriter, statusCode int, headers http.Header, body io.ReadCloser, requestID string, maxBytes uint64) (int64, error) {
+	if body != nil {
+		defer body.Close()
+	}
+	for k, vals := range headers {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	if requestID != "" {
+		w.Header().Set("X-Request-Id", requestID)
+	}
+	w.WriteHeader(statusCode)
+	flusher, canFlush := w.(http.Flusher)
+	if canFlush {
+		flusher.Flush()
+	}
+	if body == nil {
+		return 0, nil
+	}
+
+	buf := make([]byte, 8192)
+	var total int64
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return total, ctx.Err()
+		}
+		n, err := body.Read(buf)
+		if n > 0 {
+			if maxBytes > 0 && uint64(total)+uint64(n) > maxBytes {
+				return total, errors.New(errors.CodeBadUpstream, errors.StatusBadUpstream, "upstream stream exceeds size limit")
+			}
+			wn, wErr := w.Write(buf[:n])
+			total += int64(wn)
+			if canFlush {
+				flusher.Flush()
+			}
+			if wErr != nil {
+				return total, wErr
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				return total, nil
+			}
+			return total, err
+		}
 	}
 }
 

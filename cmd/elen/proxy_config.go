@@ -2,26 +2,22 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
-	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"time"
 
 	"elenktis/proxy/authentication"
-	"elenktis/proxy/blueprint"
+	"elenktis/proxy/lifecycle"
 	"elenktis/proxy/signatures"
-	"elenktis/runtime/errors"
 	elcrypto "elenktis/stdlib/crypto"
-	"elenktis/stdlib/network"
 )
 
 type popKeyJSON struct {
@@ -46,21 +42,37 @@ type remoteAdapterJSON struct {
 	Token    string `json:"token,omitempty"`
 }
 
+type adminPrincipalJSON struct {
+	ID          string   `json:"id"`
+	Role        string   `json:"role"`
+	Permissions []string `json:"permissions"`
+}
+
 type proxyRuntimeConfig struct {
-	TrustedProxies         []string              `json:"trusted_proxies,omitempty"`
-	AdminTLSCert           string                `json:"admin_tls_cert,omitempty"`
-	AdminTLSKey            string                `json:"admin_tls_key,omitempty"`
-	ReplayURL              string                `json:"replay_url,omitempty"`
-	ReplayToken            string                `json:"replay_token,omitempty"`
-	PublisherPublicKeyB64  string                `json:"publisher_public_key_b64,omitempty"`
-	SubjectSalt            string                `json:"subject_salt,omitempty"`
-	DrainTimeout           string                `json:"drain_timeout,omitempty"`
-	CircuitBreakerFailures int                   `json:"circuit_breaker_failures,omitempty"`
-	CircuitBreakerCooldown string                `json:"circuit_breaker_cooldown,omitempty"`
-	JWT                    *jwtConfigJSON        `json:"jwt,omitempty"`
-	PoPKeys                map[string]popKeyJSON `json:"pop_keys,omitempty"`
-	Introspection          *remoteAdapterJSON    `json:"introspection,omitempty"`
-	ResourceLoader         *remoteAdapterJSON    `json:"resource_loader,omitempty"`
+	TrustedProxies         []string                      `json:"trusted_proxies,omitempty"`
+	AllowedOrigins         []string                      `json:"allowed_origins,omitempty"`
+	AdminTLSCert           string                        `json:"admin_tls_cert,omitempty"`
+	AdminTLSKey            string                        `json:"admin_tls_key,omitempty"`
+	AdminClientCA          string                        `json:"admin_client_ca,omitempty"`
+	AdminPrincipals        map[string]adminPrincipalJSON `json:"admin_principals,omitempty"`
+	RedisURL               string                        `json:"redis_url,omitempty"`
+	ReplayURL              string                        `json:"replay_url,omitempty"`
+	ReplayToken            string                        `json:"replay_token,omitempty"`
+	RateLimitURL           string                        `json:"ratelimit_url,omitempty"`
+	RateLimitToken         string                        `json:"ratelimit_token,omitempty"`
+	RateLimitFailOpen      bool                          `json:"ratelimit_fail_open,omitempty"`
+	SessionURL             string                        `json:"session_url,omitempty"`
+	SessionToken           string                        `json:"session_token,omitempty"`
+	OTLPEndpoint           string                        `json:"otlp_endpoint,omitempty"`
+	PublisherPublicKeyB64  string                        `json:"publisher_public_key_b64,omitempty"`
+	SubjectSalt            string                        `json:"subject_salt,omitempty"`
+	DrainTimeout           string                        `json:"drain_timeout,omitempty"`
+	CircuitBreakerFailures int                           `json:"circuit_breaker_failures,omitempty"`
+	CircuitBreakerCooldown string                        `json:"circuit_breaker_cooldown,omitempty"`
+	JWT                    *jwtConfigJSON                `json:"jwt,omitempty"`
+	PoPKeys                map[string]popKeyJSON         `json:"pop_keys,omitempty"`
+	Introspection          *remoteAdapterJSON            `json:"introspection,omitempty"`
+	ResourceLoader         *remoteAdapterJSON            `json:"resource_loader,omitempty"`
 }
 
 func loadProxyRuntimeConfig(path string) (*proxyRuntimeConfig, error) {
@@ -81,7 +93,14 @@ func loadProxyRuntimeConfig(path string) (*proxyRuntimeConfig, error) {
 }
 
 func buildTLSServerConfig(certPath, keyPath, label string) (*tls.Config, error) {
+	return buildTLSServerConfigWithClientCA(certPath, keyPath, "", label)
+}
+
+func buildTLSServerConfigWithClientCA(certPath, keyPath, clientCAPath, label string) (*tls.Config, error) {
 	if certPath == "" && keyPath == "" {
+		if clientCAPath != "" {
+			return nil, fmt.Errorf("%s cert and key are required when client CA is configured", label)
+		}
 		return nil, nil
 	}
 	if certPath == "" || keyPath == "" {
@@ -91,11 +110,63 @@ func buildTLSServerConfig(certPath, keyPath, label string) (*tls.Config, error) 
 	if err != nil {
 		return nil, fmt.Errorf("failed loading %s TLS certificate: %w", label, err)
 	}
-	return &tls.Config{
+	tlsCfg := &tls.Config{
 		MinVersion:       tls.VersionTLS13,
 		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
 		Certificates:     []tls.Certificate{cert},
-	}, nil
+	}
+	if strings.TrimSpace(clientCAPath) != "" {
+		pemBytes, err := os.ReadFile(clientCAPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed reading %s client CA bundle: %w", label, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("invalid PEM certificates in %s client CA bundle", label)
+		}
+		tlsCfg.ClientCAs = pool
+		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	return tlsCfg, nil
+}
+
+func buildAdminAuthFromConfig(cfg *proxyRuntimeConfig, cliToken string) lifecycle.AdminAuthenticator {
+	principals := make(map[string]lifecycle.AdminIdentity)
+	if cfg != nil {
+		for tok, p := range cfg.AdminPrincipals {
+			if strings.TrimSpace(tok) == "" {
+				continue
+			}
+			perms := make(map[string]bool, len(p.Permissions))
+			for _, perm := range p.Permissions {
+				perms[perm] = true
+			}
+			role := p.Role
+			if role == "" {
+				role = "admin"
+			}
+			id := p.ID
+			if id == "" {
+				id = "admin"
+			}
+			principals[tok] = lifecycle.AdminIdentity{ID: id, Role: role, Permissions: perms}
+		}
+	}
+	if strings.TrimSpace(cliToken) != "" {
+		principals[cliToken] = lifecycle.AdminIdentity{
+			ID:   "cli-admin",
+			Role: "admin",
+			Permissions: map[string]bool{
+				"policy:read":     true,
+				"policy:activate": true,
+				"policy:rollback": true,
+			},
+		}
+	}
+	if len(principals) == 0 {
+		return nil
+	}
+	return lifecycle.TokenAdminConfig{Principals: principals}
 }
 
 func isLoopbackListenAddr(addr string) bool {
@@ -122,8 +193,11 @@ func validateEndpointURL(rawURL string, devHTTP bool, label string) error {
 	return nil
 }
 
-func buildAuthenticatorFromConfig(cfg *proxyRuntimeConfig, devHTTP, allowPriv bool) (*authentication.Authenticator, error) {
-	var authCfg authentication.Config
+func buildAuthenticatorFromConfig(cfg *proxyRuntimeConfig, sessions *authentication.SessionStore, devHTTP, allowPriv bool) (*authentication.Authenticator, error) {
+	authCfg := authentication.Config{Sessions: sessions}
+	if cfg != nil {
+		authCfg.AllowedOrigins = cfg.AllowedOrigins
+	}
 	if cfg != nil && cfg.JWT != nil {
 		j := cfg.JWT
 		jwtCfg := &authentication.JWTConfig{
@@ -171,7 +245,18 @@ func buildAuthenticatorFromConfig(cfg *proxyRuntimeConfig, devHTTP, allowPriv bo
 		if err := validateEndpointURL(cfg.Introspection.Endpoint, devHTTP, "introspection"); err != nil {
 			return nil, err
 		}
-		authCfg.Introspector = newRemoteIntrospector(cfg.Introspection.Endpoint, cfg.Introspection.Token, allowPriv)
+		var cbCooldown time.Duration
+		if cfg.CircuitBreakerCooldown != "" {
+			cbCooldown, _ = time.ParseDuration(cfg.CircuitBreakerCooldown)
+		}
+		authCfg.Introspector = newRemoteIntrospectorWithOptions(
+			cfg.Introspection.Endpoint,
+			cfg.Introspection.Token,
+			allowPriv,
+			cfg.CircuitBreakerFailures,
+			cbCooldown,
+			5*time.Second,
+		)
 	}
 	return authentication.New(authCfg), nil
 }
@@ -219,117 +304,4 @@ func buildSignatureVerifierFromConfig(cfg *proxyRuntimeConfig) (*signatures.Veri
 		}
 		return &km, nil
 	}, nil), nil
-}
-
-func buildSafeHTTPClient(allowPriv bool) *http.Client {
-	netCfg := network.DefaultConfig()
-	netCfg.AllowPrivateIPs = allowPriv
-	netCfg.DialTimeout = 2 * time.Second
-	netCfg.RequestTimeout = 3 * time.Second
-	return &http.Client{
-		Timeout: 3 * time.Second,
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, netw, addr string) (net.Conn, error) {
-				return network.SafeDialContext(ctx, netw, addr, netCfg)
-			},
-			TLSClientConfig:     network.NewTLSConfig().GoTLSConfig(),
-			MaxIdleConns:        64,
-			MaxIdleConnsPerHost: 32,
-			IdleConnTimeout:     60 * time.Second,
-		},
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
-
-func newRemoteIntrospector(endpoint, token string, allowPriv bool) authentication.IntrospectorFunc {
-	cli := buildSafeHTTPClient(allowPriv)
-	ep := strings.TrimRight(endpoint, "/")
-	return func(ctx context.Context, tok string) (*authentication.Identity, error) {
-		payload, _ := json.Marshal(map[string]string{"token": tok})
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep, bytes.NewReader(payload))
-		if err != nil {
-			return nil, errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "introspection request error")
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-		resp, err := cli.Do(req)
-		if err != nil {
-			return nil, errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "introspection backend unavailable").WithCause(err)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "token introspection denied")
-		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 32768))
-		if err != nil {
-			return nil, errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "introspection response read error")
-		}
-		var out struct {
-			Active  bool           `json:"active"`
-			Subject string         `json:"sub"`
-			Role    string         `json:"role"`
-			Tenant  string         `json:"tenant"`
-			Scopes  []string       `json:"scopes"`
-			Claims  map[string]any `json:"claims"`
-		}
-		if err := json.Unmarshal(raw, &out); err != nil || !out.Active || out.Subject == "" {
-			return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "inactive or malformed introspection response")
-		}
-		return &authentication.Identity{
-			ID:            out.Subject,
-			Subject:       out.Subject,
-			Role:          out.Role,
-			Tenant:        out.Tenant,
-			Authenticated: true,
-			Scopes:        out.Scopes,
-			Claims:        out.Claims,
-		}, nil
-	}
-}
-
-type httpResourceLoader struct {
-	endpoint string
-	token    string
-	client   *http.Client
-}
-
-func (l *httpResourceLoader) LoadResource(ctx context.Context, route *blueprint.CompiledRoute, id *authentication.Identity, params map[string]string) (map[string]any, error) {
-	bodyMap := map[string]any{
-		"route_id": route.Request.ID,
-		"params":   params,
-	}
-	if id != nil {
-		bodyMap["subject"] = id.Subject
-		bodyMap["tenant"] = id.Tenant
-	}
-	rawReq, _ := json.Marshal(bodyMap)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(l.endpoint, "/"), bytes.NewReader(rawReq))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if l.token != "" {
-		req.Header.Set("Authorization", "Bearer "+l.token)
-	}
-	resp, err := l.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("resource loader returned %d", resp.StatusCode)
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32768))
-	if err != nil {
-		return nil, err
-	}
-	var attrs map[string]any
-	if err := json.Unmarshal(raw, &attrs); err != nil {
-		return nil, err
-	}
-	return attrs, nil
 }

@@ -20,6 +20,8 @@ export type {
   FrontmanResponse,
   ValidationIssue,
   FrontmanClientConfig,
+  RetryPolicy,
+  ServerSentEvent,
 } from "./types.ts";
 export {
   assertPublicManifest,
@@ -44,3 +46,5 @@ export { signRfc9421Request } from "./rfc9421.ts";
 export type { SignRequestParams, SignedRequestArtifact } from "./rfc9421.ts";
 export { FrontmanClient, createFrontman } from "./client.ts";
 export type { RouteInvoker } from "./client.ts";
+export { EncryptedSignerVault, MemoryKeyStore, createIndexedDBStore } from "./storage.ts";
+export type { EncryptedSignerRecord, KeyValueKeyStore } from "./storage.ts";

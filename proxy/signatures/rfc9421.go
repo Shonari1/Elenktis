@@ -103,7 +103,7 @@ func (v *Verifier) Verify(in VerifyInput) (*VerifiedResult, error) {
 		if in.Replay.MaxAgeNs > 0 {
 			maxAge = time.Duration(in.Replay.MaxAgeNs)
 		}
-		if in.Replay.ClockSkewNs >= 0 && in.Replay.ClockSkewNs > 0 {
+		if (in.Replay.HasClockSkew && in.Replay.ClockSkewNs >= 0) || in.Replay.ClockSkewNs > 0 {
 			skew = time.Duration(in.Replay.ClockSkewNs)
 		}
 		nonceRequired = in.Replay.NonceRequired || in.Replay.Enabled
