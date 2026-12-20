@@ -77,7 +77,8 @@ export async function signRfc9421Request(params: SignRequestParams): Promise<Sig
   const expires = created + ttl;
 
   const quotedComps = components.map((c) => `"${c}"`).join(" ");
-  const rawParams = `(${quotedComps});created=${created};expires=${expires};keyid="${params.signer.keyId}";alg="${params.signer.algorithm}";tag="${SIGNATURE_PROFILE_TAG}"`;
+  const escKeyId = params.signer.keyId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const rawParams = `(${quotedComps});created=${created};expires=${expires};keyid="${escKeyId}";alg="${params.signer.algorithm}";tag="${SIGNATURE_PROFILE_TAG}"`;
 
   const lines: string[] = [];
   for (const comp of components) {

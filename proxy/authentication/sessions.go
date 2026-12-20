@@ -50,9 +50,14 @@ func (s *SessionStore) Put(token string, rec SessionRecord) {
 	}
 	if _, exists := s.sessions[token]; !exists && len(s.sessions) >= s.maxEntries {
 		now := time.Now()
+		scanned := 0
 		for k, v := range s.sessions {
 			if !v.ExpiresAt.IsZero() && now.After(v.ExpiresAt) {
 				delete(s.sessions, k)
+			}
+			scanned++
+			if scanned >= 256 {
+				break
 			}
 		}
 		if len(s.sessions) >= s.maxEntries {
@@ -88,6 +93,11 @@ func (s *SessionStore) Lookup(token string, now time.Time) (SessionRecord, bool)
 		return SessionRecord{}, false
 	}
 	if !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt) {
+		s.mu.Lock()
+		if cur, ok2 := s.sessions[token]; ok2 && !cur.ExpiresAt.IsZero() && now.After(cur.ExpiresAt) {
+			delete(s.sessions, token)
+		}
+		s.mu.Unlock()
 		return SessionRecord{}, false
 	}
 	return rec, true

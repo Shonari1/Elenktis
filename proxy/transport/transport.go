@@ -129,7 +129,11 @@ func (p *Pool) Forward(ctx context.Context, dest *backend.Destination, req *Forw
 		entry.breaker.recordFailure(nowFn())
 		return nil, classifyTransportErr(err)
 	}
-	entry.breaker.recordSuccess()
+	if resp.StatusCode >= http.StatusInternalServerError {
+		entry.breaker.recordFailure(nowFn())
+	} else {
+		entry.breaker.recordSuccess()
+	}
 	return response.ReadAndSanitize(resp, maxRespBytes, req.Authenticated)
 }
 
@@ -159,7 +163,11 @@ func (p *Pool) ForwardOrStream(ctx context.Context, dest *backend.Destination, r
 		entry.breaker.recordFailure(nowFn())
 		return nil, classifyTransportErr(err)
 	}
-	entry.breaker.recordSuccess()
+	if resp.StatusCode >= http.StatusInternalServerError {
+		entry.breaker.recordFailure(nowFn())
+	} else {
+		entry.breaker.recordSuccess()
+	}
 
 	if response.IsStreamingResponse(resp) {
 		return &StreamResult{

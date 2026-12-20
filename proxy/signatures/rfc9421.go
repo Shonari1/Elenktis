@@ -129,9 +129,9 @@ func (v *Verifier) Verify(in VerifyInput) (*VerifiedResult, error) {
 		return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "missing X-Elenktis-Nonce header")
 	}
 
-	if len(in.Body) > 0 {
+	if gotDigest := strings.TrimSpace(in.Headers.Get("Content-Digest")); len(in.Body) > 0 || gotDigest != "" {
 		expectedDigest := ComputeContentDigest(in.Body)
-		if got := strings.TrimSpace(in.Headers.Get("Content-Digest")); !hmac.Equal([]byte(got), []byte(expectedDigest)) {
+		if !hmac.Equal([]byte(gotDigest), []byte(expectedDigest)) {
 			return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "Content-Digest mismatch")
 		}
 	}
@@ -191,8 +191,9 @@ func SignHTTPRequest(req *http.Request, body []byte, routeID, nonce, keyID, alg 
 	}
 	created := now.Unix()
 	expires := now.Add(ttl).Unix()
+	escKeyID := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(keyID)
 	rawParams := fmt.Sprintf(`(%s);created=%d;expires=%d;keyid="%s";alg="%s";tag="%s"`,
-		strings.Join(quoted, " "), created, expires, keyID, alg, version.SignatureProfileVersion)
+		strings.Join(quoted, " "), created, expires, escKeyID, alg, version.SignatureProfileVersion)
 
 	psi := &parsedSigInput{
 		label:      "sig1",

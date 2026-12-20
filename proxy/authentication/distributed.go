@@ -4,17 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha512"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
-	"sync"
 	"time"
 
+	"elenktis/internal/httputil"
 	"elenktis/internal/redisclient"
 	"elenktis/runtime/errors"
 )
@@ -155,11 +155,14 @@ func (r *RedisSessionBackend) Put(ctx context.Context, tokenHash string, rec Ses
 	if err != nil {
 		return err
 	}
-	var ttl time.Duration
+	ttl := 24 * time.Hour
 	if !rec.ExpiresAt.IsZero() {
 		ttl = time.Until(rec.ExpiresAt)
 		if ttl <= 0 {
 			return nil
+		}
+		if ttl > 7*24*time.Hour {
+			ttl = 7 * 24 * time.Hour
 		}
 	}
 	return r.Client.SetMillis(ctx, r.prefix()+tokenHash, string(encoded), ttl)
@@ -186,26 +189,13 @@ type HTTPSessionBackend struct {
 	Endpoint string
 	Token    string
 	Client   *http.Client
-
-	clientOnce    sync.Once
-	defaultClient *http.Client
 }
 
 func (h *HTTPSessionBackend) httpClient() *http.Client {
 	if h.Client != nil {
 		return h.Client
 	}
-	h.clientOnce.Do(func() {
-		h.defaultClient = &http.Client{
-			Timeout: 2 * time.Second,
-			Transport: &http.Transport{
-				MaxIdleConns:        128,
-				MaxIdleConnsPerHost: 64,
-				IdleConnTimeout:     60 * time.Second,
-			},
-		}
-	})
-	return h.defaultClient
+	return httputil.DefaultPooledClient()
 }
 
 type sessionPutReq struct {
@@ -218,7 +208,7 @@ func (h *HTTPSessionBackend) Get(ctx context.Context, tokenHash string) (Session
 	if h == nil || strings.TrimSpace(h.Endpoint) == "" {
 		return SessionRecord{}, false, fmt.Errorf("shared HTTP session endpoint missing")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(h.Endpoint, "/")+"/get?token_hash="+tokenHash, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(h.Endpoint, "/")+"/get?token_hash="+url.QueryEscape(tokenHash), nil)
 	if err != nil {
 		return SessionRecord{}, false, err
 	}
@@ -319,20 +309,17 @@ func (h *HTTPSessionBackend) Ping(ctx context.Context) error {
 	return nil
 }
 
+func validTokenHash(h string) bool {
+	if len(h) == 0 || len(h) > 128 {
+		return false
+	}
+	_, err := hex.DecodeString(h)
+	return err == nil
+}
+
 // NewSharedSessionHandler serves distributed session get/put/delete/healthz over HTTP.
 func NewSharedSessionHandler(backend SessionBackend, authToken string) http.Handler {
 	mux := http.NewServeMux()
-	checkAuth := func(w http.ResponseWriter, r *http.Request) bool {
-		if authToken == "" {
-			return true
-		}
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(authToken)) != 1 {
-			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-			return false
-		}
-		return true
-	}
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if p, ok := backend.(interface{ Ping(context.Context) error }); ok {
 			if err := p.Ping(r.Context()); err != nil {
@@ -344,11 +331,11 @@ func NewSharedSessionHandler(backend SessionBackend, authToken string) http.Hand
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 	mux.HandleFunc("/get", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || !checkAuth(w, r) {
+		if r.Method != http.MethodGet || !httputil.VerifyBearerAuth(w, r, authToken) {
 			return
 		}
 		h := r.URL.Query().Get("token_hash")
-		if h == "" {
+		if !validTokenHash(h) {
 			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
 			return
 		}
@@ -365,13 +352,18 @@ func NewSharedSessionHandler(backend SessionBackend, authToken string) http.Hand
 		_ = json.NewEncoder(w).Encode(rec)
 	})
 	mux.HandleFunc("/put", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || !checkAuth(w, r) {
+		if r.Method != http.MethodPost || !httputil.VerifyBearerAuth(w, r, authToken) {
 			return
 		}
 		var req sessionPutReq
-		if err := json.NewDecoder(io.LimitReader(r.Body, 32768)).Decode(&req); err != nil || req.TokenHash == "" {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 32768)).Decode(&req); err != nil || !validTokenHash(req.TokenHash) {
 			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
 			return
+		}
+		if req.Record.ExpiresAt.IsZero() {
+			req.Record.ExpiresAt = time.Now().UTC().Add(24 * time.Hour)
+		} else if maxExp := time.Now().UTC().Add(7 * 24 * time.Hour); req.Record.ExpiresAt.After(maxExp) {
+			req.Record.ExpiresAt = maxExp
 		}
 		if err := backend.Put(r.Context(), req.TokenHash, req.Record); err != nil {
 			http.Error(w, `{"error":"unavailable"}`, http.StatusServiceUnavailable)
@@ -381,13 +373,13 @@ func NewSharedSessionHandler(backend SessionBackend, authToken string) http.Hand
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 	mux.HandleFunc("/delete", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || !checkAuth(w, r) {
+		if r.Method != http.MethodPost || !httputil.VerifyBearerAuth(w, r, authToken) {
 			return
 		}
 		var req struct {
 			TokenHash string `json:"token_hash"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || req.TokenHash == "" {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || !validTokenHash(req.TokenHash) {
 			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
 			return
 		}

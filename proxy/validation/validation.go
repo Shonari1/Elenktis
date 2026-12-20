@@ -141,14 +141,22 @@ func decodeAndReencodeJSON(raw []byte, fields []blueprint.FieldSpec, unknownPoli
 	return dst, b, nil
 }
 
+const maxFormFields = 1024
+
 func decodeAndValidateFormBody(raw []byte, fields []blueprint.FieldSpec, unknownPolicy, dupPolicy string, dst map[string]any) ([]byte, error) {
 	bodyStr := string(raw)
 	if strings.Contains(bodyStr, ";") || containsCtlString(bodyStr) {
 		return nil, errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "disallowed character in form body")
 	}
+	if strings.Count(bodyStr, "&") >= maxFormFields {
+		return nil, errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "form body exceeds maximum field count")
+	}
 	vals, err := url.ParseQuery(bodyStr)
 	if err != nil {
 		return nil, errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "malformed form-urlencoded body").WithCause(err)
+	}
+	if len(vals) > maxFormFields {
+		return nil, errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "form body exceeds maximum field count")
 	}
 	if err := validateKeyValueFields(vals, fields, unknownPolicy, dupPolicy, dst, "body field"); err != nil {
 		return nil, err

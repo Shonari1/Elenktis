@@ -37,6 +37,8 @@ export async function parseSuccessResponse<TRes>(resp: Response): Promise<Frontm
   return { status: resp.status, headers: resp.headers, requestId: reqId, data: parsed as TRes };
 }
 
+const MAX_SSE_EVENT_BYTES = 1 << 20;
+
 export async function* readSSEStream(
   reader: ReadableStreamDefaultReader<Uint8Array>,
 ): AsyncGenerator<ServerSentEvent> {
@@ -46,6 +48,7 @@ export async function* readSSEStream(
   let curId: string | undefined;
   let curRetry: number | undefined;
   let dataLines: string[] = [];
+  let eventBytes = 0;
 
   const flushEvent = (): ServerSentEvent | null => {
     if (dataLines.length === 0 && curEvent === undefined && curId === undefined) return null;
@@ -57,12 +60,16 @@ export async function* readSSEStream(
     curId = undefined;
     curRetry = undefined;
     dataLines = [];
+    eventBytes = 0;
     return ev;
   };
 
   while (true) {
     const { done, value } = await reader.read();
     buf += decoder.decode(value ?? new Uint8Array(), { stream: !done });
+    if (buf.length > MAX_SSE_EVENT_BYTES) {
+      throw new FrontmanError("ELEN_FRONTMAN_SSE_TOO_LARGE", "SSE stream event exceeded 1 MiB limit", 413);
+    }
     let nlIdx: number;
     while ((nlIdx = buf.indexOf("\n")) >= 0) {
       const line = buf.slice(0, nlIdx).replace(/\r$/, "");
@@ -79,8 +86,13 @@ export async function* readSSEStream(
       if (val.startsWith(" ")) val = val.slice(1);
       if (field === "event") curEvent = val;
       else if (field === "id") curId = val;
-      else if (field === "data") dataLines.push(val);
-      else if (field === "retry") {
+      else if (field === "data") {
+        eventBytes += val.length + 1;
+        if (eventBytes > MAX_SSE_EVENT_BYTES) {
+          throw new FrontmanError("ELEN_FRONTMAN_SSE_TOO_LARGE", "SSE stream event exceeded 1 MiB limit", 413);
+        }
+        dataLines.push(val);
+      } else if (field === "retry") {
         const n = Number.parseInt(val, 10);
         if (Number.isFinite(n)) curRetry = n;
       }

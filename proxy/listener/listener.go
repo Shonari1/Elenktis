@@ -2,27 +2,31 @@ package listener
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/tls"
-	"encoding/hex"
 	"fmt"
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"elenktis/proxy/artifacts"
 	"elenktis/proxy/authentication"
+	"elenktis/proxy/backend"
 	"elenktis/proxy/blueprint"
+	"elenktis/proxy/ca"
 	"elenktis/proxy/hooks"
+	"elenktis/proxy/idempotency"
 	"elenktis/proxy/lifecycle"
 	"elenktis/proxy/normalize"
 	"elenktis/proxy/observability"
 	"elenktis/proxy/ratelimit"
 	"elenktis/proxy/replay"
 	"elenktis/proxy/response"
+	"elenktis/proxy/security"
 	"elenktis/proxy/signatures"
 	"elenktis/proxy/transport"
+	"elenktis/proxy/tunnel"
 	"elenktis/proxy/validation"
 	"elenktis/runtime/telemetry"
 )
@@ -100,6 +104,13 @@ type Config struct {
 	// Optional OpenTelemetry OTLP/HTTP collector endpoint.
 	OTLPEndpoint string
 	OTLPClient   *http.Client
+
+	// Optional zero-trust, tunnel, CA, and app-security extensions.
+	FieldCrypto      *security.FieldCrypto
+	IdempotencyStore idempotency.Store
+	EdgeHub          *tunnel.EdgeHub
+	CA               *ca.Authority
+	Spans            *telemetry.SpanRecorder
 }
 
 // Server serves one Request Proxy with atomic snapshot policy swaps and optional isolated admin endpoints.
@@ -112,6 +123,16 @@ type Server struct {
 	replay         replay.Store
 	limiter        *ratelimit.Limiter
 	pool           *transport.Pool
+	extMu          sync.RWMutex
+	policyGen      atomic.Uint64
+	probeCtx       context.Context
+	probeCancel    context.CancelFunc
+	pools          map[string]*backend.Pool
+	lbSeq          uint64
+	threat         *security.ThreatScorer
+	fieldCrypto    *security.FieldCrypto
+	idem           idempotency.Store
+	spans          *telemetry.SpanRecorder
 	trustedProxies []*net.IPNet
 
 	mu          sync.Mutex
@@ -179,7 +200,13 @@ func NewServer(cfg Config) (*Server, error) {
 
 	auth := cfg.Authenticator
 	if auth == nil {
-		auth = authentication.New(authentication.Config{})
+		authCfg := authentication.Config{}
+		if cfg.CA != nil {
+			authCfg.RevokedChecker = func(ctx context.Context, serialHex string) bool {
+				return cfg.CA.IsRevoked(ctx, serialHex)
+			}
+		}
+		auth = authentication.New(authCfg)
 	}
 	if auth.HasDistributedSessions() {
 		obs.RegisterProbe("session_store", auth.PingSessions)
@@ -211,6 +238,19 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("invalid trusted proxy CIDR: %w", err)
 	}
 
+	spans := cfg.Spans
+	if spans == nil {
+		spans = telemetry.NewSpanRecorder(1024)
+	}
+	idem := cfg.IdempotencyStore
+	if idem == nil {
+		idem = idempotency.NewMemoryStore(16384, nil)
+	}
+	var threat *security.ThreatScorer
+	if active.Proxy.Threat != nil && active.Proxy.Threat.Enabled {
+		threat = security.NewThreatScorer(*active.Proxy.Threat, nil)
+	}
+
 	srv := &Server{
 		cfg:            cfg,
 		manager:        mgr,
@@ -220,10 +260,16 @@ func NewServer(cfg Config) (*Server, error) {
 		replay:         rep,
 		limiter:        lim,
 		pool:           pool,
+		threat:         threat,
+		fieldCrypto:    cfg.FieldCrypto,
+		idem:           idem,
+		spans:          spans,
 		trustedProxies: trustedNets,
 		listenAddr:     addr,
 		adminAddr:      cfg.AdminListenAddr,
 	}
+	srv.initBackendPools(active)
+	srv.policyGen.Store(active.Generation)
 
 	reqTO := time.Duration(active.Proxy.Limits.RequestTimeoutNs)
 	if reqTO <= 0 {
@@ -250,6 +296,7 @@ func NewServer(cfg Config) (*Server, error) {
 				Observability:     obs,
 				Authenticator:     cfg.AdminAuth,
 				RequireClientCert: cfg.AdminRequireClientCert,
+				Inspector:         srv.InspectSnapshot,
 			}),
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       15 * time.Second,
@@ -257,160 +304,4 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 	}
 	return srv, nil
-}
-
-// Manager returns the atomic policy lifecycle Manager driving this server.
-func (s *Server) Manager() *lifecycle.Manager { return s.manager }
-
-// Observability returns the server's telemetry Recorder.
-func (s *Server) Observability() *observability.Recorder { return s.obs }
-
-// Handler returns the public HTTP handler enforcing only declared routes (no admin endpoints).
-func (s *Server) Handler() http.Handler {
-	return http.HandlerFunc(s.serveHTTP)
-}
-
-// Addr returns the bound public listener address once Start binds the socket.
-func (s *Server) Addr() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.ln != nil {
-		return s.ln.Addr().String()
-	}
-	return s.listenAddr
-}
-
-// AdminAddr returns the bound isolated admin listener address if AdminListenAddr was configured.
-func (s *Server) AdminAddr() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.adminLn != nil {
-		return s.adminLn.Addr().String()
-	}
-	return s.adminAddr
-}
-
-// Start binds public and optional admin listeners and serves until ctx cancels, then drains gracefully.
-func (s *Server) Start(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.listenAddr)
-	if err != nil {
-		return err
-	}
-	if !s.cfg.DevHTTP && s.cfg.TLSConfig != nil {
-		tlsCfg := s.cfg.TLSConfig.Clone()
-		if tlsCfg.MinVersion < tls.VersionTLS13 {
-			tlsCfg.MinVersion = tls.VersionTLS13
-		}
-		if len(tlsCfg.CurvePreferences) == 0 {
-			tlsCfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
-		}
-		ln = tls.NewListener(ln, tlsCfg)
-	}
-
-	var adminLn net.Listener
-	if s.adminServer != nil {
-		adminLn, err = net.Listen("tcp", s.adminAddr)
-		if err != nil {
-			_ = ln.Close()
-			return err
-		}
-		if s.cfg.AdminTLSConfig != nil {
-			tlsCfg := s.cfg.AdminTLSConfig.Clone()
-			if tlsCfg.MinVersion < tls.VersionTLS13 {
-				tlsCfg.MinVersion = tls.VersionTLS13
-			}
-			if len(tlsCfg.CurvePreferences) == 0 {
-				tlsCfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
-			}
-			adminLn = tls.NewListener(adminLn, tlsCfg)
-		}
-	}
-
-	s.mu.Lock()
-	s.ln = ln
-	s.adminLn = adminLn
-	s.mu.Unlock()
-
-	errCh := make(chan error, 2)
-	go func() {
-		if sErr := s.httpServer.Serve(ln); sErr != nil && sErr != http.ErrServerClosed {
-			errCh <- sErr
-			return
-		}
-		errCh <- nil
-	}()
-	if s.adminServer != nil && adminLn != nil {
-		go func() {
-			if aErr := s.adminServer.Serve(adminLn); aErr != nil && aErr != http.ErrServerClosed {
-				errCh <- aErr
-			}
-		}()
-	}
-
-	var otlpExp *telemetry.OTLPExporter
-	if s.cfg.OTLPEndpoint != "" {
-		otlpExp = telemetry.StartOTLPExporter(s.obs.Registry(), telemetry.OTLPConfig{
-			Endpoint:    s.cfg.OTLPEndpoint,
-			ServiceName: activeServiceName(s),
-			Client:      s.cfg.OTLPClient,
-		})
-	}
-
-	select {
-	case <-ctx.Done():
-		s.obs.SetDraining(true)
-		drainTimeout := s.cfg.DrainTimeout
-		if drainTimeout <= 0 {
-			drainTimeout = 5 * time.Second
-		}
-		shutCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
-		defer cancel()
-		_ = s.httpServer.Shutdown(shutCtx)
-		if s.adminServer != nil {
-			_ = s.adminServer.Shutdown(shutCtx)
-		}
-		otlpExp.Close()
-		s.pool.Close()
-		return <-errCh
-	case sErr := <-errCh:
-		s.obs.SetDraining(true)
-		if s.adminServer != nil {
-			_ = s.adminServer.Close()
-		}
-		_ = s.httpServer.Close()
-		otlpExp.Close()
-		s.pool.Close()
-		return sErr
-	}
-}
-
-func activeServiceName(s *Server) string {
-	if snap := s.manager.Active(); snap != nil && snap.Proxy.Name != "" {
-		return "elenktis-proxy-" + snap.Proxy.Name
-	}
-	return "elenktis-proxy"
-}
-
-func newRequestID() string {
-	var b [12]byte
-	_, _ = rand.Read(b[:])
-	return "req_" + hex.EncodeToString(b[:])
-}
-
-type hookRunnerAdapter struct {
-	r *hooks.Runner
-}
-
-func (a *hookRunnerAdapter) RunHook(ctx context.Context, stage string, hook blueprint.HookBinding, in HookInput) error {
-	return a.r.RunHook(ctx, stage, hook, hooks.Input{
-		RequestID: in.RequestID,
-		Method:    in.Method,
-		Path:      in.Path,
-		Headers:   in.Headers,
-		Query:     in.Query,
-		Route:     in.Route,
-		Identity:  in.Identity,
-		Validated: in.Validated,
-		Response:  in.Response,
-	})
 }

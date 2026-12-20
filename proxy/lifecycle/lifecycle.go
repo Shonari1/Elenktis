@@ -1,9 +1,11 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha512"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -151,12 +153,16 @@ type PolicyEvent struct {
 
 // Manager coordinates atomic live policy swaps and instant rollback to the last-known-good Snapshot.
 type Manager struct {
-	cfg      ManagerConfig
-	active   atomic.Pointer[Snapshot]
-	mu       sync.Mutex
-	previous *Snapshot
-	nextGen  uint64
-	events   []PolicyEvent
+	cfg              ManagerConfig
+	active           atomic.Pointer[Snapshot]
+	shadow           atomic.Pointer[Snapshot]
+	shadowEvaluated  uint64
+	shadowWouldBlock uint64
+	shadowMatched    uint64
+	mu               sync.Mutex
+	previous         *Snapshot
+	nextGen          uint64
+	events           []PolicyEvent
 }
 
 // NewManager initializes a lifecycle Manager with an optional pre-verified initial Snapshot.
@@ -333,8 +339,13 @@ func VerifyPublisherSignature(raw []byte, digestHex string, pub []byte) error {
 	}
 	digestBytes := raw[sigStart-68 : sigStart-4]
 	sum := sha512.Sum512(raw[:sigStart-68])
-	_ = digestHex
-	if !elcrypto.MLDSA65Verify(pub, sum[:], raw[sigStart:]) || !elcrypto.MLDSA65Verify(pub, digestBytes, raw[sigStart:]) {
+	if !bytes.Equal(sum[:], digestBytes) {
+		return fmt.Errorf("publisher artifact digest mismatch")
+	}
+	if digestHex != "" && digestHex != hex.EncodeToString(sum[:]) {
+		return fmt.Errorf("publisher artifact header digest mismatch")
+	}
+	if !elcrypto.MLDSA65Verify(pub, sum[:], raw[sigStart:]) {
 		return fmt.Errorf("publisher ML-DSA-65 signature verification failed")
 	}
 	return nil

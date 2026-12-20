@@ -3,16 +3,15 @@ package ratelimit
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
+	"elenktis/internal/httputil"
 	"elenktis/internal/redisclient"
 )
 
@@ -27,28 +26,29 @@ local burst = tonumber(ARGV[1])
 local rate = tonumber(ARGV[2])
 local now_ms = tonumber(ARGV[3])
 local ttl_ms = tonumber(ARGV[4])
+local cost = tonumber(ARGV[5]) or 1.0
 local vals = redis.call('HMGET', key, 'tokens', 'ts')
 local tokens = tonumber(vals[1])
 local ts = tonumber(vals[2])
 if tokens == nil or ts == nil then
-  tokens = burst - 1.0
+  tokens = burst - cost
   if tokens < 0 then return 0 end
   redis.call('HSET', key, 'tokens', tostring(tokens), 'ts', tostring(now_ms))
   redis.call('PEXPIRE', key, ttl_ms)
   return 1
 end
 local elapsed = (now_ms - ts) / 1000.0
-if elapsed > 0 then
+if elapsed > 0 and rate > 0 then
   tokens = tokens + elapsed * rate
   if tokens > burst then tokens = burst end
   ts = now_ms
 end
-if tokens < 1.0 then
+if tokens < cost then
   redis.call('HSET', key, 'tokens', tostring(tokens), 'ts', tostring(ts))
   redis.call('PEXPIRE', key, ttl_ms)
   return 0
 end
-tokens = tokens - 1.0
+tokens = tokens - cost
 redis.call('HSET', key, 'tokens', tostring(tokens), 'ts', tostring(ts))
 redis.call('PEXPIRE', key, ttl_ms)
 return 1
@@ -76,20 +76,33 @@ func (r *RedisBackend) Allow(ctx context.Context, key string, rpm int64, now tim
 	if rpm <= 0 {
 		return true, nil
 	}
+	return r.AllowCost(ctx, key, float64(rpm), float64(rpm)/60.0, 1.0, 120*time.Second, now)
+}
+
+// AllowCost executes an atomic weighted token-bucket check in Redis/Valkey.
+func (r *RedisBackend) AllowCost(ctx context.Context, key string, burst, ratePerSec, cost float64, ttl time.Duration, now time.Time) (bool, error) {
+	if r == nil || r.Client == nil {
+		return false, fmt.Errorf("redis rate limit backend uninitialized")
+	}
+	if cost <= 0 {
+		cost = 1
+	}
+	if ttl <= 0 {
+		ttl = 120 * time.Second
+	}
 	prefix := r.KeyPrefix
 	if prefix == "" {
 		prefix = "elenktis:rl:"
 	}
-	rate := float64(rpm) / 60.0
-	ttlMs := int64(120000)
 	res, err := r.Client.Eval(
 		ctx,
 		redisTokenBucketScript,
 		[]string{prefix + key},
-		strconv.FormatInt(rpm, 10),
-		strconv.FormatFloat(rate, 'f', 6, 64),
+		strconv.FormatFloat(burst, 'f', 6, 64),
+		strconv.FormatFloat(ratePerSec, 'f', 6, 64),
 		strconv.FormatInt(now.UTC().UnixMilli(), 10),
-		strconv.FormatInt(ttlMs, 10),
+		strconv.FormatInt(ttl.Milliseconds(), 10),
+		strconv.FormatFloat(cost, 'f', 6, 64),
 	)
 	if err != nil {
 		return false, err
@@ -114,26 +127,13 @@ type HTTPBackend struct {
 	Endpoint string
 	Token    string
 	Client   *http.Client
-
-	clientOnce    sync.Once
-	defaultClient *http.Client
 }
 
 func (h *HTTPBackend) httpClient() *http.Client {
 	if h.Client != nil {
 		return h.Client
 	}
-	h.clientOnce.Do(func() {
-		h.defaultClient = &http.Client{
-			Timeout: 2 * time.Second,
-			Transport: &http.Transport{
-				MaxIdleConns:        128,
-				MaxIdleConnsPerHost: 64,
-				IdleConnTimeout:     60 * time.Second,
-			},
-		}
-	})
-	return h.defaultClient
+	return httputil.DefaultPooledClient()
 }
 
 type allowRequest struct {
@@ -220,12 +220,8 @@ func NewSharedHTTPHandler(backend Backend, authToken string) http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if authToken != "" {
-			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(authToken)) != 1 {
-				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-				return
-			}
+		if !httputil.VerifyBearerAuth(w, r, authToken) {
+			return
 		}
 		var req allowRequest
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || req.Key == "" || req.RPM <= 0 {

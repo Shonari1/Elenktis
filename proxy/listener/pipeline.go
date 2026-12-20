@@ -84,6 +84,8 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			ev.Status = http.StatusServiceUnavailable
 			ev.ErrorCode = errors.CodeServiceUnavail
 		}
+		s.recordThreatForCode(ev.ClientIP, ev.ErrorCode)
+		s.spans.Record(traceCtx.TraceID, "request", start, ev.ErrorCode)
 		response.WriteError(w, err, reqID)
 	}
 
@@ -91,6 +93,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "proxy policy snapshot unavailable"))
 		return
 	}
+	s.ensurePolicyExtensions(snap)
 
 	timeout := time.Duration(snap.Proxy.Limits.RequestTimeoutNs)
 	if timeout <= 0 {
@@ -121,6 +124,14 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	ev.Method = norm.Method
 	ev.Path = norm.CanonicalPath
 	ev.ClientIP = norm.ClientIP
+	if handled, corsStatus, tErr := s.handleCORSAndThreat(ctx, w, r, snap, norm.ClientIP); handled {
+		ev.Status = corsStatus
+		return
+	} else if tErr != nil {
+		reject(tErr)
+		return
+	}
+	s.evalShadow(norm)
 
 	// 3. Canonical method+path routing against immutable snapshot.
 	match, err := router.Match(snap.Bundle.Registry, snap.Proxy.Name, norm.Method, norm.CanonicalPath)
@@ -198,9 +209,40 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 9. Pinned static backend egress forwarding with traceparent injection.
-	dest, ok := lookupDestination(snap, route.Backend)
-	if !ok {
+	// 8b. Route quotas, access gateway, upload inspection, gRPC guard, and WS upgrade.
+	grpcTO, err := s.enforceRouteExtensions(ctx, r, norm, route, id)
+	if err != nil {
+		reject(err)
+		return
+	}
+	if grpcTO > 0 {
+		var gCancel context.CancelFunc
+		ctx, gCancel = context.WithTimeout(ctx, grpcTO)
+		defer gCancel()
+	}
+	fwdRawQuery := buildForwardQuery(route.Request, norm)
+	if wsHandled, wsStatus, wsErrCode := s.tryWebSocketProxy(ctx, w, r, snap, route, norm, fwdRawQuery, reqID); wsHandled {
+		ev.Status, ev.ErrorCode = wsStatus, wsErrCode
+		return
+	}
+
+	// 8c. Idempotency replay/reservation for mutations.
+	idemSt, replayResp, err := s.beginIdempotency(ctx, r, norm, route, id)
+	if err != nil {
+		reject(err)
+		return
+	}
+	if replayResp != nil {
+		ev.Status = replayResp.StatusCode
+		bytesOut = int64(len(replayResp.Body))
+		response.WriteUpstream(w, replayResp, reqID)
+		return
+	}
+
+	// 9. Pinned static/pooled backend egress forwarding with traceparent injection.
+	dest, releaseOrigin := s.selectDestination(snap, route.Backend)
+	if dest == nil {
+		s.finishIdempotency(ctx, idemSt, nil)
 		reject(errors.New(errors.CodeBadUpstream, errors.StatusBadUpstream, "backend destination unavailable"))
 		return
 	}
@@ -211,9 +253,14 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case len(validated.CanonicalBody) > 0:
 		fwdBody = validated.CanonicalBody
 	}
+	fwdBody, err = s.applyFieldCryptoReq(fwdBody, route)
+	if err != nil {
+		s.finishIdempotency(ctx, idemSt, nil)
+		reject(err)
+		return
+	}
 	fwdHeaders := buildForwardHeaders(route.Request, norm, validated, len(fwdBody) > 0)
 	telemetry.InjectHeaders(fwdHeaders, traceCtx)
-	fwdRawQuery := buildForwardQuery(route.Request, norm)
 
 	upStart := time.Now()
 	res, err := s.pool.ForwardOrStream(ctx, dest, &transport.ForwardRequest{
@@ -226,27 +273,43 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		SubjectID:     ev.SubjectID,
 		Authenticated: id != nil && id.Authenticated,
 	}, snap.Proxy.Limits.MaxResponseBytes)
-	upstreamMs = time.Since(upStart).Milliseconds()
+	upDur := time.Since(upStart)
+	releaseOrigin(upDur)
+	upstreamMs = upDur.Milliseconds()
 	ps := s.pool.Stats()
 	s.obs.RecordPoolStats(ps.InFlight, ps.MaxConns)
 	if err != nil {
+		upCode := errors.CodeBadUpstream
+		var rtErr *errors.RuntimeError
+		if stderrors.As(err, &rtErr) && rtErr != nil {
+			upCode = rtErr.Code
+		}
+		s.spans.Record(traceCtx.TraceID, "upstream", upStart, upCode)
+		s.finishIdempotency(ctx, idemSt, nil)
 		reject(err)
 		return
 	}
+	s.spans.Record(traceCtx.TraceID, "upstream", upStart, "ok")
 	if res.Release != nil {
 		defer res.Release()
 	}
 	if res.Stream != nil {
+		response.ApplySecurityHeaders(res.Headers, snap.Proxy.SecurityHeaders)
+		if snap.Proxy.CORS != nil {
+			response.StripUpstreamCORS(res.Headers)
+		}
 		hookResp := &response.UpstreamResponse{StatusCode: res.Stream.StatusCode, Headers: res.Headers}
 		if err := s.runHookIfPresent(ctx, snap, "after_response", HookInput{
 			RequestID: reqID, Method: norm.Method, Path: norm.CanonicalPath, Headers: norm.Headers, Query: norm.QueryParams,
 			Route: route, Identity: id, Validated: validated, Response: hookResp,
 		}); err != nil {
 			_ = res.Stream.Body.Close()
+			s.finishIdempotency(ctx, idemSt, nil)
 			reject(err)
 			return
 		}
 		written, _ := response.WriteStreaming(ctx, w, res.Stream.StatusCode, res.Headers, res.Stream.Body, reqID, snap.Proxy.Limits.MaxResponseBytes)
+		s.finishIdempotency(ctx, idemSt, nil)
 		bytesOut = written
 		ev.Status = res.Stream.StatusCode
 		return
@@ -258,9 +321,17 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		RequestID: reqID, Method: norm.Method, Path: norm.CanonicalPath, Headers: norm.Headers, Query: norm.QueryParams,
 		Route: route, Identity: id, Validated: validated, Response: upResp,
 	}); err != nil {
+		s.finishIdempotency(ctx, idemSt, nil)
 		reject(err)
 		return
 	}
+	if err := s.applyResponseGuards(upResp, route, snap); err != nil {
+		s.finishIdempotency(ctx, idemSt, nil)
+		reject(err)
+		return
+	}
+	s.finishIdempotency(ctx, idemSt, upResp)
+	s.spans.Record(traceCtx.TraceID, "request", start, "ok")
 
 	bytesOut = int64(len(upResp.Body))
 	ev.Status = upResp.StatusCode

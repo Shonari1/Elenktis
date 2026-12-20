@@ -53,6 +53,9 @@ func parseSignatureInput(hdr string) (*parsedSigInput, error) {
 		return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "malformed Signature-Input header")
 	}
 	label := strings.TrimSpace(hdr[:eq])
+	if !isValidSigLabel(label) {
+		return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "invalid RFC 8941 signature label")
+	}
 	rest := strings.TrimSpace(hdr[eq+1:])
 	if !strings.HasPrefix(rest, "(") {
 		return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "malformed Signature-Input component list")
@@ -70,8 +73,12 @@ func parseSignatureInput(hdr string) (*parsedSigInput, error) {
 		comps = append(comps, item[1:len(item)-1])
 	}
 
+	parts, err := splitSigParams(rest[closeIdx+1:])
+	if err != nil {
+		return nil, err
+	}
 	out := &parsedSigInput{label: label, rawParams: rest, components: comps}
-	for _, part := range strings.Split(rest[closeIdx+1:], ";") {
+	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -81,7 +88,10 @@ func parseSignatureInput(hdr string) (*parsedSigInput, error) {
 			return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "invalid Signature-Input parameter")
 		}
 		k := strings.TrimSpace(kv[0])
-		v := strings.Trim(strings.TrimSpace(kv[1]), `"`)
+		v, err := unquoteSigParam(strings.TrimSpace(kv[1]))
+		if err != nil {
+			return nil, err
+		}
 		switch k {
 		case "created":
 			n, err := strconv.ParseInt(v, 10, 64)
@@ -107,6 +117,82 @@ func parseSignatureInput(hdr string) (*parsedSigInput, error) {
 		return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "missing required RFC 9421 signature metadata")
 	}
 	return out, nil
+}
+
+func isValidSigLabel(s string) bool {
+	if s == "" {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'a' && c0 <= 'z') || c0 == '*') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '*' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func splitSigParams(s string) ([]string, error) {
+	var parts []string
+	var cur strings.Builder
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			cur.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if inQuote && ch == '\\' {
+			cur.WriteByte(ch)
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			inQuote = !inQuote
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == ';' && !inQuote {
+			parts = append(parts, cur.String())
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	if inQuote || escaped {
+		return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "unterminated quote in Signature-Input parameter")
+	}
+	if cur.Len() > 0 {
+		parts = append(parts, cur.String())
+	}
+	return parts, nil
+}
+
+func unquoteSigParam(s string) (string, error) {
+	if len(s) == 0 || s[0] != '"' {
+		return s, nil
+	}
+	if len(s) < 2 || s[len(s)-1] != '"' {
+		return "", errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "unterminated quoted Signature-Input parameter")
+	}
+	var b strings.Builder
+	for i := 1; i < len(s)-1; i++ {
+		if s[i] == '\\' {
+			if i+1 >= len(s)-1 {
+				return "", errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "invalid escape in Signature-Input parameter")
+			}
+			i++
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String(), nil
 }
 
 func parseSignatureValue(hdr, expectedLabel string) ([]byte, error) {

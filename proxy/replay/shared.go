@@ -3,7 +3,6 @@ package replay
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +14,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"elenktis/internal/httputil"
 )
 
 // FileKVBackend provides an atomic, multi-instance POSIX-locked shared replay store
@@ -170,26 +171,13 @@ type HTTPBackend struct {
 	Endpoint string
 	Token    string
 	Client   *http.Client
-
-	clientOnce    sync.Once
-	defaultClient *http.Client
 }
 
 func (h *HTTPBackend) httpClient() *http.Client {
 	if h.Client != nil {
 		return h.Client
 	}
-	h.clientOnce.Do(func() {
-		h.defaultClient = &http.Client{
-			Timeout: 2 * time.Second,
-			Transport: &http.Transport{
-				MaxIdleConns:        128,
-				MaxIdleConnsPerHost: 64,
-				IdleConnTimeout:     60 * time.Second,
-			},
-		}
-	})
-	return h.defaultClient
+	return httputil.DefaultPooledClient()
 }
 
 type consumeRequest struct {
@@ -282,12 +270,8 @@ func NewSharedHTTPHandler(backend DistributedBackend, authToken string) http.Han
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if authToken != "" {
-			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(authToken)) != 1 {
-				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-				return
-			}
+		if !httputil.VerifyBearerAuth(w, r, authToken) {
+			return
 		}
 		var req consumeRequest
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || req.Key == "" {

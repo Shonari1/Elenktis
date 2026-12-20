@@ -37,7 +37,9 @@ type BackendSpec struct {
 	RequestTimeoutNs  int64  `json:"request_timeout_ns"`
 	MaxConnections    int64  `json:"max_connections"`
 	AllowRedirects    bool   `json:"allow_redirects"`
-	InsecureAllowHTTP bool   `json:"insecure_allow_http,omitempty"`
+	InsecureAllowHTTP bool                `json:"insecure_allow_http,omitempty"`
+	Origins           []BackendOriginSpec `json:"origins,omitempty"`
+	LoadBalance       *LoadBalanceSpec    `json:"load_balance,omitempty"`
 }
 
 // ProxySpec describes an HTTP/HTTPS Request Proxy listener, resource limits, hooks, and routes.
@@ -48,8 +50,11 @@ type ProxySpec struct {
 	Listen     string        `json:"listen"`
 	UseBackend string        `json:"use_backend,omitempty"`
 	Limits     LimitsSpec    `json:"limits"`
-	Hooks      []HookBinding `json:"hooks,omitempty"`
-	Requests   []RequestSpec `json:"requests,omitempty"`
+	Hooks           []HookBinding        `json:"hooks,omitempty"`
+	Requests        []RequestSpec        `json:"requests,omitempty"`
+	CORS            *CORSPolicySpec      `json:"cors,omitempty"`
+	SecurityHeaders *SecurityHeadersSpec `json:"security_headers,omitempty"`
+	Threat          *ThreatPolicySpec    `json:"threat,omitempty"`
 }
 
 // LimitsSpec bounds admission, parsing, concurrency, and hook execution per proxy.
@@ -101,8 +106,16 @@ type RequestSpec struct {
 	Headers          []FieldSpec    `json:"headers,omitempty"`
 	Query            []FieldSpec    `json:"query,omitempty"`
 	Body             []FieldSpec    `json:"body,omitempty"`
-	ReplayProtection *ReplaySpec    `json:"replay_protection,omitempty"`
-	Authorize        *AuthorizeSpec `json:"authorize,omitempty"`
+	ReplayProtection *ReplaySpec          `json:"replay_protection,omitempty"`
+	Authorize        *AuthorizeSpec       `json:"authorize,omitempty"`
+	ResponsePolicy   *ResponsePolicySpec  `json:"response_policy,omitempty"`
+	FieldCrypto      *FieldCryptoSpec     `json:"field_crypto,omitempty"`
+	Idempotency      *IdempotencySpec     `json:"idempotency,omitempty"`
+	Upload           *UploadPolicySpec    `json:"upload,omitempty"`
+	Access           *AccessGatewaySpec   `json:"access,omitempty"`
+	WebSocket        *WebSocketPolicySpec `json:"websocket,omitempty"`
+	GRPC             *GRPCPolicySpec      `json:"grpc,omitempty"`
+	Quota            *RateQuotaSpec       `json:"quota,omitempty"`
 }
 
 // FieldSpec describes one typed field and optional where constraint predicate.

@@ -99,6 +99,7 @@ type AdminHandlerConfig struct {
 	MaxAuthFailures   int
 	FailureWindow     time.Duration
 	MaxArtifact       int64
+	Inspector         func() map[string]any
 }
 
 type authFailureLimiter struct {
@@ -154,9 +155,24 @@ func (l *authFailureLimiter) recordFailure(ip string, now time.Time) {
 			}
 		}
 		if len(l.entries) >= 4096 {
-			for k := range l.entries {
-				delete(l.entries, k)
-				break
+			var evictKey string
+			var evictCount int
+			var evictOldest time.Time
+			first := true
+			for k, v := range l.entries {
+				var latest time.Time
+				if len(v) > 0 {
+					latest = v[len(v)-1]
+				}
+				if first || len(v) < evictCount || (len(v) == evictCount && latest.Before(evictOldest)) {
+					evictKey = k
+					evictCount = len(v)
+					evictOldest = latest
+					first = false
+				}
+			}
+			if evictKey != "" {
+				delete(l.entries, evictKey)
 			}
 		}
 	}
@@ -279,6 +295,7 @@ func NewAdminHandler(cfg AdminHandlerConfig) http.Handler {
 		})
 	})
 
+	registerExtendedAdminRoutes(mux, cfg, limiter, maxArt)
 	return mux
 }
 

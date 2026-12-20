@@ -22,6 +22,12 @@ func writeRESPArray(w *bufio.Writer, args []string) error {
 	return nil
 }
 
+const (
+	maxRESPBulkBytes = 16 << 20
+	maxRESPArrayLen  = 65536
+	maxRESPLineBytes = 1 << 20
+)
+
 func readRESPReply(r *bufio.Reader) (any, error) {
 	line, err := readRESPLine(r)
 	if err != nil {
@@ -49,12 +55,15 @@ func readRESPReply(r *bufio.Reader) (any, error) {
 		if n < 0 {
 			return nil, ErrNil
 		}
-		if n > 16<<20 {
+		if n > maxRESPBulkBytes {
 			return nil, fmt.Errorf("RESP bulk payload %d exceeds 16MB limit", n)
 		}
 		buf := make([]byte, n+2)
 		if _, err := io.ReadFull(r, buf); err != nil {
 			return nil, err
+		}
+		if buf[n] != '\r' || buf[n+1] != '\n' {
+			return nil, fmt.Errorf("malformed RESP bulk string terminator")
 		}
 		return string(buf[:n]), nil
 	case '*':
@@ -64,6 +73,9 @@ func readRESPReply(r *bufio.Reader) (any, error) {
 		}
 		if n < 0 {
 			return nil, ErrNil
+		}
+		if n > maxRESPArrayLen {
+			return nil, fmt.Errorf("RESP array length %d exceeds limit %d", n, maxRESPArrayLen)
 		}
 		out := make([]any, n)
 		for i := 0; i < n; i++ {
@@ -82,11 +94,25 @@ func readRESPReply(r *bufio.Reader) (any, error) {
 }
 
 func readRESPLine(r *bufio.Reader) (string, error) {
-	line, err := r.ReadString('\n')
-	if err != nil {
-		return "", err
+	var buf []byte
+	for len(buf) < maxRESPLineBytes {
+		frag, isPrefix, err := r.ReadSlice('\n')
+		if err == nil {
+			if len(buf)+len(frag) > maxRESPLineBytes {
+				return "", fmt.Errorf("RESP line exceeds %d byte limit", maxRESPLineBytes)
+			}
+			buf = append(buf, frag...)
+			return strings.TrimSuffix(strings.TrimSuffix(string(buf), "\n"), "\r"), nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) || !isPrefix {
+			return "", err
+		}
+		if len(buf)+len(frag) > maxRESPLineBytes {
+			return "", fmt.Errorf("RESP line exceeds %d byte limit", maxRESPLineBytes)
+		}
+		buf = append(buf, frag...)
 	}
-	return strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r"), nil
+	return "", fmt.Errorf("RESP line exceeds %d byte limit", maxRESPLineBytes)
 }
 
 type respError struct {
@@ -101,6 +127,27 @@ func isTransientConnErr(err error) bool {
 		return false
 	}
 	return !errors.Is(err, ErrNil) && !errors.Is(err, context.Canceled)
+}
+
+// isIdempotentRedisCmd prevents retrying SET NX or EVAL on a dropped pooled connection
+// where the server may already have executed the first attempt.
+func isIdempotentRedisCmd(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch strings.ToUpper(args[0]) {
+	case "GET", "PING", "EXISTS", "DEL", "SELECT", "AUTH":
+		return true
+	case "SET":
+		for _, a := range args[3:] {
+			if strings.EqualFold(a, "NX") || strings.EqualFold(a, "XX") {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func isProtocolOrConnErr(err error) bool {

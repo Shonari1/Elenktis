@@ -232,7 +232,7 @@ func (c *Client) Do(ctx context.Context, args ...string) (any, error) {
 		return nil, err
 	}
 	val, err := c.execOnConn(ctx, cn, args...)
-	if err != nil && fromPool && isTransientConnErr(err) {
+	if err != nil && fromPool && isTransientConnErr(err) && isIdempotentRedisCmd(args) {
 		_ = cn.nc.Close()
 		cn, _, err = c.acquireFresh(ctx)
 		if err != nil {

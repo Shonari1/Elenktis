@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -74,6 +75,10 @@ func cmdProxyStateServer(args []string, stdout, stderr io.Writer, jsonMode bool)
 		return emitUsageError(stderr, jsonMode, "proxy state-server", "--tls-cert and --tls-key required for non-loopback --listen unless --dev-http is set")
 	}
 
+	if strings.TrimSpace(token) == "" && !devHTTP {
+		return emitUsageError(stderr, jsonMode, "proxy state-server", "--token or ELEN_STATE_TOKEN is required unless --dev-http is set")
+	}
+
 	var (
 		replayBackend replay.DistributedBackend
 		rlBackend     ratelimit.Backend
@@ -84,6 +89,9 @@ func cmdProxyStateServer(args []string, stdout, stderr io.Writer, jsonMode bool)
 	)
 
 	if strings.TrimSpace(redisURL) != "" {
+		if u, err := url.Parse(strings.TrimSpace(redisURL)); err == nil && strings.EqualFold(u.Scheme, "redis") && !devHTTP {
+			return emitUsageError(stderr, jsonMode, "proxy state-server", "redis:// requires --dev-http; use rediss:// in production")
+		}
 		cli, err := redisclient.New(redisclient.Config{URL: redisURL, AllowPrivateIPs: allowPriv})
 		if err != nil {
 			return emitCLIError(stderr, jsonMode, "proxy state-server", "ELEN-CLI-0031", err.Error())

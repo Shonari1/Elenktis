@@ -51,6 +51,7 @@ var singletonSecurityHeaders = []string{
 	"X-Elenktis-Timestamp",
 	"X-Elenktis-Request-Id",
 	"X-Elenktis-Session",
+	"Idempotency-Key",
 	"Content-Type",
 	"Cookie",
 }
@@ -73,6 +74,9 @@ var strippedHeaders = map[string]bool{
 	"x-real-ip":           true,
 	"x-elenktis-subject":  true,
 	"x-request-id":        true,
+	"x-device-managed":    true,
+	"x-device-os-version": true,
+	"x-identity-groups":   true,
 }
 
 // ParseTrustedProxyCIDRs parses CIDR blocks or single IP addresses for trusted reverse proxies.
@@ -339,6 +343,15 @@ func extractClientIPWithProxies(r *http.Request, trusted []*net.IPNet) string {
 		}
 	}
 	return peerStr
+}
+
+// IsTrustedPeer reports whether remoteAddr belongs to any configured trusted proxy CIDR.
+func IsTrustedPeer(remoteAddr string, trusted []*net.IPNet) bool {
+	if len(trusted) == 0 {
+		return false
+	}
+	peerIP := net.ParseIP(extractClientIP(remoteAddr))
+	return peerIP != nil && ipInTrustedNets(peerIP, trusted)
 }
 
 func ipInTrustedNets(ip net.IP, nets []*net.IPNet) bool {

@@ -45,6 +45,8 @@ var commandCatalog = []commandSpec{
 	{Name: "proxy state-server", Usage: "elen proxy state-server [--listen addr]", Summary: "Run shared replay, rate-limit, and session state server", TargetStage: "Stage 11", Available: true},
 	{Name: "proxy inspect", Usage: "elen proxy inspect <artifact.elrp>", Summary: "Inspect .elrp artifact metadata and blueprints", TargetStage: "Stage 10", Available: true},
 	{Name: "proxy test", Usage: "elen proxy test [path]", Summary: "Run proxy blueprint and security tests", TargetStage: "Stage 12", Available: true},
+	{Name: "connector", Usage: "elen connector --edge addr --id id", Summary: "Run outbound-only PQ reverse tunnel connector", TargetStage: "Stage 13", Available: true},
+	{Name: "ca", Usage: "elen ca <init|issue> [flags]", Summary: "Manage ephemeral mTLS CA and short-lived certs", TargetStage: "Stage 13", Available: true},
 	{Name: "version", Usage: "elen version", Summary: "Print Elenktis language, spec, and runtime versions", TargetStage: "Stage 0", Available: true},
 	{Name: "help", Usage: "elen help", Summary: "Display CLI usage and command reference", TargetStage: "Stage 0", Available: true},
 }
@@ -95,6 +97,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return cmdPackage(rest, stdout, stderr, jsonMode)
 	case "proxy":
 		return cmdProxy(rest, stdout, stderr, jsonMode)
+	case "connector":
+		return cmdConnector(rest, stdout, stderr, jsonMode)
+	case "ca":
+		return cmdCA(rest, stdout, stderr, jsonMode)
 	default:
 		return emitUsageError(stderr, jsonMode, cmd, fmt.Sprintf("unknown command %q", cmd))
 	}

@@ -123,8 +123,12 @@ var forbiddenSecretMarkers = []string{
 	"-----BEGIN PRIVATE KEY-----",
 	"-----BEGIN RSA PRIVATE KEY-----",
 	"-----BEGIN EC PRIVATE KEY-----",
+	"-----BEGIN OPENSSH PRIVATE KEY-----",
 	"AKIA",
+	"AIza",
 	"sk_live_",
+	"sk_test_",
+	"glpat-",
 	"ghp_",
 	"xoxb-",
 }

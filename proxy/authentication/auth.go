@@ -5,8 +5,10 @@ import (
 	"crypto/hmac"
 	"crypto/sha512"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -41,13 +43,14 @@ type Identity struct {
 
 // JWTConfig configures post-quantum asymmetric/HMAC JWT validation with an explicit algorithm allowlist.
 type JWTConfig struct {
-	AllowedAlgs map[string]bool
-	Issuer      string
-	Audience    string
-	ClockSkew   time.Duration
-	MLDSA65Keys map[string][]byte
-	MLDSA87Keys map[string][]byte
-	HMACSecrets map[string][]byte
+	AllowedAlgs  map[string]bool
+	Issuer       string
+	Audience     string
+	ClockSkew    time.Duration
+	HasClockSkew bool
+	MLDSA65Keys  map[string][]byte
+	MLDSA87Keys  map[string][]byte
+	HMACSecrets  map[string][]byte
 }
 
 // IntrospectorFunc verifies opaque bearer tokens against an authority.
@@ -59,6 +62,7 @@ type Config struct {
 	Sessions       *SessionStore
 	Introspector   IntrospectorFunc
 	AllowedOrigins []string
+	RevokedChecker func(ctx context.Context, serialHex string) bool
 	NowFunc        func() time.Time
 }
 
@@ -119,6 +123,12 @@ func (a *Authenticator) Authenticate(ctx context.Context, mode string, r *http.R
 			return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "verified client mTLS certificate required")
 		}
 		leaf := r.TLS.VerifiedChains[0][0]
+		if a.cfg.RevokedChecker != nil && leaf.SerialNumber != nil {
+			serialHex := strings.ToLower(hex.EncodeToString(leaf.SerialNumber.Bytes()))
+			if a.cfg.RevokedChecker(ctx, serialHex) {
+				return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "client mTLS certificate revoked")
+			}
+		}
 		sub := strings.TrimSpace(leaf.Subject.CommonName)
 		if sub == "" && len(leaf.DNSNames) > 0 {
 			sub = leaf.DNSNames[0]
@@ -203,8 +213,10 @@ func (a *Authenticator) verifyJWT(token string, now time.Time) (*Identity, error
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "invalid JWT claims JSON")
 	}
 	skew := a.cfg.JWT.ClockSkew
-	if skew <= 0 {
+	if !a.cfg.JWT.HasClockSkew && skew <= 0 {
 		skew = 5 * time.Second
+	} else if skew < 0 {
+		skew = 0
 	}
 	exp, ok := numClaim(claims["exp"])
 	if !ok || now.Unix()-int64(skew.Seconds()) >= exp {
@@ -307,7 +319,11 @@ func verifyCookieOrigin(r *http.Request, allowedOrigins []string) error {
 	if err != nil || u.Host == "" {
 		return errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "malformed Origin for cookie session")
 	}
-	if strings.EqualFold(u.Host, r.Host) {
+	reqScheme := "http"
+	if r.TLS != nil {
+		reqScheme = "https"
+	}
+	if strings.EqualFold(u.Scheme, reqScheme) && strings.EqualFold(u.Host, r.Host) {
 		return nil
 	}
 	for _, allowed := range allowedOrigins {
@@ -320,7 +336,11 @@ func verifyCookieOrigin(r *http.Request, allowedOrigins []string) error {
 
 func numClaim(v any) (int64, bool) {
 	f, ok := v.(float64)
-	if !ok {
+	if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	// 2^63 is exact in float64; reject values outside signed int64 range.
+	if f < -9223372036854775808.0 || f >= 9223372036854775808.0 {
 		return 0, false
 	}
 	return int64(f), true

@@ -21,6 +21,7 @@ import (
 	"elenktis/proxy/listener"
 	"elenktis/proxy/ratelimit"
 	"elenktis/proxy/replay"
+	"elenktis/proxy/transport"
 	"elenktis/runtime/errors"
 	"elenktis/stdlib/network"
 )
@@ -48,56 +49,8 @@ func buildSafeHTTPClient(allowPriv bool) *http.Client {
 	}
 }
 
-type adapterCircuitBreaker struct {
-	mu          sync.Mutex
-	maxFailures int
-	cooldown    time.Duration
-	failures    int
-	openUntil   time.Time
-}
-
-func newAdapterBreaker(maxFailures int, cooldown time.Duration) *adapterCircuitBreaker {
-	if maxFailures <= 0 {
-		maxFailures = 5
-	}
-	if cooldown <= 0 {
-		cooldown = 10 * time.Second
-	}
-	return &adapterCircuitBreaker{maxFailures: maxFailures, cooldown: cooldown}
-}
-
-func (b *adapterCircuitBreaker) allow(now time.Time) bool {
-	if b == nil {
-		return true
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.openUntil.IsZero() {
-		return true
-	}
-	return !now.Before(b.openUntil)
-}
-
-func (b *adapterCircuitBreaker) recordSuccess() {
-	if b == nil {
-		return
-	}
-	b.mu.Lock()
-	b.failures = 0
-	b.openUntil = time.Time{}
-	b.mu.Unlock()
-}
-
-func (b *adapterCircuitBreaker) recordFailure(now time.Time) {
-	if b == nil {
-		return
-	}
-	b.mu.Lock()
-	b.failures++
-	if b.failures >= b.maxFailures {
-		b.openUntil = now.Add(b.cooldown)
-	}
-	b.mu.Unlock()
+func newAdapterBreaker(maxFailures int, cooldown time.Duration) *transport.Breaker {
+	return transport.NewBreaker(maxFailures, cooldown)
 }
 
 type cachedIntrospection struct {
@@ -131,7 +84,7 @@ func newRemoteIntrospectorWithOptions(endpoint, token string, allowPriv bool, ma
 			mu.RUnlock()
 		}
 
-		if !breaker.allow(now) {
+		if !breaker.Allow(now) {
 			return nil, errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "introspection circuit breaker open")
 		}
 
@@ -146,15 +99,15 @@ func newRemoteIntrospectorWithOptions(endpoint, token string, allowPriv bool, ma
 		}
 		resp, err := cli.Do(req)
 		if err != nil {
-			breaker.recordFailure(now)
+			breaker.RecordFailure(now)
 			return nil, errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "introspection backend unavailable").WithCause(err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 500 {
-			breaker.recordFailure(now)
+			breaker.RecordFailure(now)
 			return nil, errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "introspection backend error")
 		}
-		breaker.recordSuccess()
+		breaker.RecordSuccess()
 		if resp.StatusCode != http.StatusOK {
 			return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "token introspection denied")
 		}
@@ -194,7 +147,12 @@ func newRemoteIntrospectorWithOptions(endpoint, token string, allowPriv bool, ma
 				mu.Lock()
 				if len(cache) >= 8192 {
 					for k, v := range cache {
-						if !now.Before(v.expiresAt) || len(cache) >= 8192 {
+						if !now.Before(v.expiresAt) {
+							delete(cache, k)
+						}
+					}
+					if len(cache) >= 8192 {
+						for k := range cache {
 							delete(cache, k)
 							if len(cache) < 4096 {
 								break
@@ -215,12 +173,12 @@ type httpResourceLoader struct {
 	endpoint string
 	token    string
 	client   *http.Client
-	breaker  *adapterCircuitBreaker
+	breaker  *transport.Breaker
 }
 
 func (l *httpResourceLoader) LoadResource(ctx context.Context, route *blueprint.CompiledRoute, id *authentication.Identity, params map[string]string) (map[string]any, error) {
 	now := time.Now()
-	if !l.breaker.allow(now) {
+	if !l.breaker.Allow(now) {
 		return nil, fmt.Errorf("resource loader circuit breaker open")
 	}
 	bodyMap := map[string]any{
@@ -242,15 +200,15 @@ func (l *httpResourceLoader) LoadResource(ctx context.Context, route *blueprint.
 	}
 	resp, err := l.client.Do(req)
 	if err != nil {
-		l.breaker.recordFailure(now)
+		l.breaker.RecordFailure(now)
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 500 {
-		l.breaker.recordFailure(now)
+		l.breaker.RecordFailure(now)
 		return nil, fmt.Errorf("resource loader returned %d", resp.StatusCode)
 	}
-	l.breaker.recordSuccess()
+	l.breaker.RecordSuccess()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("resource loader returned %d", resp.StatusCode)
 	}

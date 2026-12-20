@@ -95,17 +95,53 @@ func ReadAndSanitize(resp *http.Response, maxBytes uint64, authenticated bool) (
 	}, nil
 }
 
+var singletonResponseHeaders = map[string]bool{
+	"content-security-policy":          true,
+	"strict-transport-security":        true,
+	"permissions-policy":               true,
+	"referrer-policy":                  true,
+	"x-frame-options":                  true,
+	"x-content-type-options":           true,
+	"cache-control":                    true,
+	"access-control-allow-origin":      true,
+	"access-control-allow-credentials": true,
+	"access-control-expose-headers":    true,
+}
+
+// StripUpstreamCORS removes upstream Access-Control-* headers when Elenktis enforces declarative CORS.
+func StripUpstreamCORS(h http.Header) {
+	if h == nil {
+		return
+	}
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), "access-control-") {
+			delete(h, k)
+		}
+	}
+}
+
+func copyHeadersSafe(dst, src http.Header) {
+	for k, vals := range src {
+		if len(vals) == 0 {
+			continue
+		}
+		if singletonResponseHeaders[strings.ToLower(k)] {
+			dst.Set(k, vals[len(vals)-1])
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
+
 // WriteUpstream writes a sanitized upstream response to the client ResponseWriter.
 func WriteUpstream(w http.ResponseWriter, up *UpstreamResponse, requestID string) {
 	if up == nil {
 		WriteError(w, errors.New(errors.CodeBadUpstream, errors.StatusBadUpstream, "missing upstream response"), requestID)
 		return
 	}
-	for k, vals := range up.Headers {
-		for _, v := range vals {
-			w.Header().Add(k, v)
-		}
-	}
+	copyHeadersSafe(w.Header(), up.Headers)
 	if requestID != "" {
 		w.Header().Set("X-Request-Id", requestID)
 	}
@@ -120,11 +156,7 @@ func WriteStreaming(ctx context.Context, w http.ResponseWriter, statusCode int, 
 	if body != nil {
 		defer body.Close()
 	}
-	for k, vals := range headers {
-		for _, v := range vals {
-			w.Header().Add(k, v)
-		}
-	}
+	copyHeadersSafe(w.Header(), headers)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	if requestID != "" {

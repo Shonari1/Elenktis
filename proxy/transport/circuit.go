@@ -94,3 +94,37 @@ func (cb *circuitBreaker) recordFailure(now time.Time) {
 		cb.halfOpenUsed = false
 	}
 }
+
+// Breaker is a thread-safe circuit breaker with a single-probe half-open guard.
+type Breaker struct {
+	inner *circuitBreaker
+}
+
+// NewBreaker constructs an exported Breaker with default threshold/cooldown when zero.
+func NewBreaker(maxFailures int, cooldown time.Duration) *Breaker {
+	return &Breaker{inner: newCircuitBreaker(maxFailures, cooldown)}
+}
+
+// Allow reports whether a request may proceed at time now.
+func (b *Breaker) Allow(now time.Time) bool {
+	if b == nil {
+		return true
+	}
+	return b.inner.allow(now)
+}
+
+// RecordSuccess resets failure count and closes the breaker.
+func (b *Breaker) RecordSuccess() {
+	if b == nil {
+		return
+	}
+	b.inner.recordSuccess()
+}
+
+// RecordFailure records a failure and opens the breaker when the threshold is reached.
+func (b *Breaker) RecordFailure(now time.Time) {
+	if b == nil {
+		return
+	}
+	b.inner.recordFailure(now)
+}

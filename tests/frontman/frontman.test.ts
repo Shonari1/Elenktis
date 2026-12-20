@@ -403,4 +403,3 @@ test("streamRoute decodes SSE frames and EncryptedSignerVault wraps key non-extr
   assert.deepEqual(events[0], { event: "token", id: "1", data: "hello\nworld" });
   assert.deepEqual(events[1], { retry: 1500, data: "done" });
 });
-
