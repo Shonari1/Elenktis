@@ -42,9 +42,9 @@ var (
 		omega:       55,
 		cTildeBytes: 48,
 		etaPolyLen:  128,
-		pkLen:       32 + 6*320,                // 1952
+		pkLen:       32 + 6*320,                    // 1952
 		skLen:       32 + 32 + 64 + 11*128 + 6*416, // 4032
-		sigLen:      48 + 5*640 + 55 + 6,       // 3309
+		sigLen:      48 + 5*640 + 55 + 6,           // 3309
 	}
 	paramsMLDSA87 = mldsaParams{
 		name:        "ml-dsa-87",
@@ -56,9 +56,9 @@ var (
 		omega:       75,
 		cTildeBytes: 64,
 		etaPolyLen:  96,
-		pkLen:       32 + 8*320,                // 2592
+		pkLen:       32 + 8*320,                   // 2592
 		skLen:       32 + 32 + 64 + 15*96 + 8*416, // 4896
-		sigLen:      64 + 7*640 + 75 + 8,       // 4627
+		sigLen:      64 + 7*640 + 75 + 8,          // 4627
 	}
 )
 

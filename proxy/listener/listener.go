@@ -15,6 +15,7 @@ import (
 	"elenktis/proxy/backend"
 	"elenktis/proxy/blueprint"
 	"elenktis/proxy/ca"
+	"elenktis/proxy/cache"
 	"elenktis/proxy/hooks"
 	"elenktis/proxy/idempotency"
 	"elenktis/proxy/lifecycle"
@@ -106,11 +107,14 @@ type Config struct {
 	OTLPClient   *http.Client
 
 	// Optional zero-trust, tunnel, CA, and app-security extensions.
-	FieldCrypto      *security.FieldCrypto
-	IdempotencyStore idempotency.Store
-	EdgeHub          *tunnel.EdgeHub
-	CA               *ca.Authority
-	Spans            *telemetry.SpanRecorder
+	FieldCrypto         *security.FieldCrypto
+	IdempotencyStore    idempotency.Store
+	EdgeHub             *tunnel.EdgeHub
+	CA                  *ca.Authority
+	Spans               *telemetry.SpanRecorder
+	ThreatBackend       security.ThreatBackend
+	AdminFailureBackend lifecycle.AdminFailureBackend
+	CacheStore          *cache.Store
 }
 
 // Server serves one Request Proxy with atomic snapshot policy swaps and optional isolated admin endpoints.
@@ -132,6 +136,8 @@ type Server struct {
 	threat         *security.ThreatScorer
 	fieldCrypto    *security.FieldCrypto
 	idem           idempotency.Store
+	respCache      *cache.Store
+	mirrors        *MirrorPool
 	spans          *telemetry.SpanRecorder
 	trustedProxies []*net.IPNet
 
@@ -249,8 +255,13 @@ func NewServer(cfg Config) (*Server, error) {
 	var threat *security.ThreatScorer
 	if active.Proxy.Threat != nil && active.Proxy.Threat.Enabled {
 		threat = security.NewThreatScorer(*active.Proxy.Threat, nil)
+		threat.SetBackend(cfg.ThreatBackend)
 	}
 
+	respCache := cfg.CacheStore
+	if respCache == nil {
+		respCache = cache.New(0, nil, nil)
+	}
 	srv := &Server{
 		cfg:            cfg,
 		manager:        mgr,
@@ -263,6 +274,8 @@ func NewServer(cfg Config) (*Server, error) {
 		threat:         threat,
 		fieldCrypto:    cfg.FieldCrypto,
 		idem:           idem,
+		respCache:      respCache,
+		mirrors:        NewMirrorPool(cfg.AllowPrivateBackend),
 		spans:          spans,
 		trustedProxies: trustedNets,
 		listenAddr:     addr,
@@ -296,6 +309,7 @@ func NewServer(cfg Config) (*Server, error) {
 				Observability:     obs,
 				Authenticator:     cfg.AdminAuth,
 				RequireClientCert: cfg.AdminRequireClientCert,
+				FailureBackend:    cfg.AdminFailureBackend,
 				Inspector:         srv.InspectSnapshot,
 			}),
 			ReadHeaderTimeout: 5 * time.Second,

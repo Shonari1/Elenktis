@@ -26,17 +26,17 @@ type Manifest struct {
 
 // BackendSpec describes a validated upstream service origin and transport policy.
 type BackendSpec struct {
-	Name              string `json:"name"`
-	Module            string `json:"module"`
-	Pub               bool   `json:"pub"`
-	Origin            string `json:"origin"`
-	Scheme            string `json:"scheme"`
-	Host              string `json:"host"`
-	TLS               string `json:"tls"`
-	ConnectTimeoutNs  int64  `json:"connect_timeout_ns"`
-	RequestTimeoutNs  int64  `json:"request_timeout_ns"`
-	MaxConnections    int64  `json:"max_connections"`
-	AllowRedirects    bool   `json:"allow_redirects"`
+	Name              string              `json:"name"`
+	Module            string              `json:"module"`
+	Pub               bool                `json:"pub"`
+	Origin            string              `json:"origin"`
+	Scheme            string              `json:"scheme"`
+	Host              string              `json:"host"`
+	TLS               string              `json:"tls"`
+	ConnectTimeoutNs  int64               `json:"connect_timeout_ns"`
+	RequestTimeoutNs  int64               `json:"request_timeout_ns"`
+	MaxConnections    int64               `json:"max_connections"`
+	AllowRedirects    bool                `json:"allow_redirects"`
 	InsecureAllowHTTP bool                `json:"insecure_allow_http,omitempty"`
 	Origins           []BackendOriginSpec `json:"origins,omitempty"`
 	LoadBalance       *LoadBalanceSpec    `json:"load_balance,omitempty"`
@@ -44,17 +44,19 @@ type BackendSpec struct {
 
 // ProxySpec describes an HTTP/HTTPS Request Proxy listener, resource limits, hooks, and routes.
 type ProxySpec struct {
-	Name       string        `json:"name"`
-	Module     string        `json:"module"`
-	Pub        bool          `json:"pub"`
-	Listen     string        `json:"listen"`
-	UseBackend string        `json:"use_backend,omitempty"`
-	Limits     LimitsSpec    `json:"limits"`
+	Name            string               `json:"name"`
+	Module          string               `json:"module"`
+	Pub             bool                 `json:"pub"`
+	Listen          string               `json:"listen"`
+	UseBackend      string               `json:"use_backend,omitempty"`
+	Limits          LimitsSpec           `json:"limits"`
 	Hooks           []HookBinding        `json:"hooks,omitempty"`
 	Requests        []RequestSpec        `json:"requests,omitempty"`
 	CORS            *CORSPolicySpec      `json:"cors,omitempty"`
 	SecurityHeaders *SecurityHeadersSpec `json:"security_headers,omitempty"`
 	Threat          *ThreatPolicySpec    `json:"threat,omitempty"`
+	Cache           *CachePolicySpec     `json:"cache,omitempty"`
+	Mirror          *MirrorPolicySpec    `json:"mirror,omitempty"`
 }
 
 // LimitsSpec bounds admission, parsing, concurrency, and hook execution per proxy.
@@ -91,21 +93,21 @@ type RouteSegment struct {
 
 // RequestSpec defines one explicit request blueprint, schema, security policy, and route.
 type RequestSpec struct {
-	Name             string         `json:"name"`
-	ID               string         `json:"id"`
-	Method           string         `json:"method"`
-	Path             string         `json:"path"`
-	CanonicalPath    string         `json:"canonical_path"`
-	Segments         []RouteSegment `json:"segments,omitempty"`
-	ContentType      string         `json:"content_type,omitempty"`
-	Authentication   string         `json:"authentication"`
-	Signature        string         `json:"signature"`
-	UnknownFields    string         `json:"unknown_fields"`
-	DuplicateFields  string         `json:"duplicate_fields"`
-	ForwardTo        string         `json:"forward_to"`
-	Headers          []FieldSpec    `json:"headers,omitempty"`
-	Query            []FieldSpec    `json:"query,omitempty"`
-	Body             []FieldSpec    `json:"body,omitempty"`
+	Name             string               `json:"name"`
+	ID               string               `json:"id"`
+	Method           string               `json:"method"`
+	Path             string               `json:"path"`
+	CanonicalPath    string               `json:"canonical_path"`
+	Segments         []RouteSegment       `json:"segments,omitempty"`
+	ContentType      string               `json:"content_type,omitempty"`
+	Authentication   string               `json:"authentication"`
+	Signature        string               `json:"signature"`
+	UnknownFields    string               `json:"unknown_fields"`
+	DuplicateFields  string               `json:"duplicate_fields"`
+	ForwardTo        string               `json:"forward_to"`
+	Headers          []FieldSpec          `json:"headers,omitempty"`
+	Query            []FieldSpec          `json:"query,omitempty"`
+	Body             []FieldSpec          `json:"body,omitempty"`
 	ReplayProtection *ReplaySpec          `json:"replay_protection,omitempty"`
 	Authorize        *AuthorizeSpec       `json:"authorize,omitempty"`
 	ResponsePolicy   *ResponsePolicySpec  `json:"response_policy,omitempty"`
@@ -116,6 +118,10 @@ type RequestSpec struct {
 	WebSocket        *WebSocketPolicySpec `json:"websocket,omitempty"`
 	GRPC             *GRPCPolicySpec      `json:"grpc,omitempty"`
 	Quota            *RateQuotaSpec       `json:"quota,omitempty"`
+	Rewrite          *RewriteSpec         `json:"rewrite,omitempty"`
+	Retry            *RetryPolicySpec     `json:"retry,omitempty"`
+	Cache            *CachePolicySpec     `json:"cache,omitempty"`
+	Mirror           *MirrorPolicySpec    `json:"mirror,omitempty"`
 }
 
 // FieldSpec describes one typed field and optional where constraint predicate.

@@ -147,11 +147,23 @@ type PropertyAssign struct {
 func (p *PropertyAssign) Kind() NodeKind        { return NodePropertyAssign }
 func (p *PropertyAssign) NodeSpan() source.Span { return p.Span }
 
+// PolicyBlock represents a nested policy block such as `cors { ... }`, `threat { ... }`,
+// `load_balance { ... }`, `origin_pool { ... }`, or `rewrite { ... }`.
+type PolicyBlock struct {
+	Name       string
+	Properties []PropertyAssign
+	Span       source.Span
+}
+
+func (p *PolicyBlock) Kind() NodeKind        { return NodePolicyBlock }
+func (p *PolicyBlock) NodeSpan() source.Span { return p.Span }
+
 // BackendDecl represents `[pub] backend Name { ... }`.
 type BackendDecl struct {
 	Pub        bool
 	Name       string
 	Properties []PropertyAssign
+	Policies   []PolicyBlock
 	Span       source.Span
 }
 
@@ -220,6 +232,7 @@ func (a *AuthorizeDecl) NodeSpan() source.Span { return a.Span }
 type RequestDecl struct {
 	Name       string
 	Properties []PropertyAssign
+	Policies   []PolicyBlock
 	Body       *SchemaBlock
 	Query      *SchemaBlock
 	Headers    *SchemaBlock
@@ -246,6 +259,7 @@ type ProxyDecl struct {
 	Pub        bool
 	Name       string
 	Properties []PropertyAssign
+	Policies   []PolicyBlock
 	Limits     *LimitsDecl
 	Requests   []*RequestDecl
 	Hooks      []HookDecl

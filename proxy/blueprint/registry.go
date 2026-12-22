@@ -90,6 +90,9 @@ func NewRegistry(m *Manifest) (*Registry, error) {
 
 		var compiled []*CompiledRoute
 		for _, r := range p.Requests {
+			if r.Signature == "required" && p.Limits.MaxHeaderBytes < 8000 {
+				return nil, bpErr("ELEN-PRX-0006", fmt.Sprintf("proxy %q max_header_bytes (%d) must be at least 8000 when request %q requires signatures", p.Name, p.Limits.MaxHeaderBytes, r.Name))
+			}
 			cr, err := validateAndCompileRoute(p.Name, r, p.UseBackend, reg.Backends)
 			if err != nil {
 				return nil, err
@@ -222,7 +225,7 @@ func validateBackendSpec(b BackendSpec) error {
 	if b.ConnectTimeoutNs <= 0 && b.RequestTimeoutNs <= 0 {
 		return bpErr("ELEN-PRX-0004", fmt.Sprintf("backend %q must define positive bounded timeouts", b.Name))
 	}
-	return nil
+	return validateBackendPoolPolicies(b)
 }
 
 func validateProxySpec(p ProxySpec) error {
@@ -253,7 +256,13 @@ func validateProxySpec(p ProxySpec) error {
 		}
 		seenHooks[h.Stage] = true
 	}
-	return nil
+	if err := validateCORS(p.Name, p.CORS); err != nil {
+		return err
+	}
+	if err := validateCachePolicy(fmt.Sprintf("proxy %q", p.Name), p.Cache); err != nil {
+		return err
+	}
+	return validateMirrorPolicy(fmt.Sprintf("proxy %q", p.Name), p.Mirror)
 }
 
 func validateAndCompileRoute(proxyName string, r RequestSpec, defaultBackend string, backends map[string]BackendSpec) (*CompiledRoute, error) {
@@ -285,6 +294,9 @@ func validateAndCompileRoute(proxyName string, r RequestSpec, defaultBackend str
 		if r.ReplayProtection.Enabled && r.ReplayProtection.MaxAgeNs > 0 && r.ReplayProtection.ClockSkewNs >= r.ReplayProtection.MaxAgeNs {
 			return nil, bpErr("ELEN-PRX-0013", fmt.Sprintf("request %q replay clock_skew must be less than max_age", r.Name))
 		}
+	}
+	if err := validateRequestTrafficPolicies(r); err != nil {
+		return nil, err
 	}
 	target := r.ForwardTo
 	if target == "" {

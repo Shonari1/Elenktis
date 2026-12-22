@@ -153,6 +153,12 @@ func WriteUpstream(w http.ResponseWriter, up *UpstreamResponse, requestID string
 
 // WriteStreaming relays sanitized SSE/streaming chunks while flushing incrementally within maxBytes.
 func WriteStreaming(ctx context.Context, w http.ResponseWriter, statusCode int, headers http.Header, body io.ReadCloser, requestID string, maxBytes uint64) (int64, error) {
+	return WriteStreamingWithPolicy(ctx, w, statusCode, headers, body, requestID, maxBytes, nil, nil)
+}
+
+// WriteStreamingWithPolicy relays streaming chunks with optional line-bounded chunk transform
+// (for DLP redaction across read boundaries) and an optional post-EOF callback (for trailers).
+func WriteStreamingWithPolicy(ctx context.Context, w http.ResponseWriter, statusCode int, headers http.Header, body io.ReadCloser, requestID string, maxBytes uint64, transform func([]byte) []byte, onDone func()) (int64, error) {
 	if body != nil {
 		defer body.Close()
 	}
@@ -168,31 +174,69 @@ func WriteStreaming(ctx context.Context, w http.ResponseWriter, statusCode int, 
 		flusher.Flush()
 	}
 	if body == nil {
+		if onDone != nil {
+			onDone()
+		}
 		return 0, nil
 	}
 
+	const maxLineBuf = 64 << 10
 	buf := make([]byte, 8192)
+	var pending []byte
 	var total int64
+	emit := func(chunk []byte) error {
+		if len(chunk) == 0 {
+			return nil
+		}
+		if transform != nil {
+			chunk = transform(chunk)
+		}
+		wn, wErr := w.Write(chunk)
+		total += int64(wn)
+		if canFlush {
+			flusher.Flush()
+		}
+		return wErr
+	}
+
 	for {
 		if ctx != nil && ctx.Err() != nil {
 			return total, ctx.Err()
 		}
 		n, err := body.Read(buf)
 		if n > 0 {
-			if maxBytes > 0 && uint64(total)+uint64(n) > maxBytes {
+			if maxBytes > 0 && uint64(total)+uint64(len(pending))+uint64(n) > maxBytes {
 				return total, errors.New(errors.CodeBadUpstream, errors.StatusBadUpstream, "upstream stream exceeds size limit")
 			}
-			wn, wErr := w.Write(buf[:n])
-			total += int64(wn)
-			if canFlush {
-				flusher.Flush()
-			}
-			if wErr != nil {
-				return total, wErr
+			if transform == nil {
+				if wErr := emit(buf[:n]); wErr != nil {
+					return total, wErr
+				}
+			} else {
+				pending = append(pending, buf[:n]...)
+				if nl := strings.LastIndexByte(string(pending), '\n'); nl >= 0 {
+					if wErr := emit(pending[:nl+1]); wErr != nil {
+						return total, wErr
+					}
+					pending = append(pending[:0], pending[nl+1:]...)
+				} else if len(pending) >= maxLineBuf {
+					if wErr := emit(pending); wErr != nil {
+						return total, wErr
+					}
+					pending = pending[:0]
+				}
 			}
 		}
 		if err != nil {
+			if transform != nil && len(pending) > 0 {
+				if wErr := emit(pending); wErr != nil {
+					return total, wErr
+				}
+			}
 			if err == io.EOF {
+				if onDone != nil {
+					onDone()
+				}
 				return total, nil
 			}
 			return total, err

@@ -96,19 +96,16 @@ func readRESPReply(r *bufio.Reader) (any, error) {
 func readRESPLine(r *bufio.Reader) (string, error) {
 	var buf []byte
 	for len(buf) < maxRESPLineBytes {
-		frag, isPrefix, err := r.ReadSlice('\n')
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > maxRESPLineBytes {
+			return "", fmt.Errorf("RESP line exceeds %d byte limit", maxRESPLineBytes)
+		}
 		if err == nil {
-			if len(buf)+len(frag) > maxRESPLineBytes {
-				return "", fmt.Errorf("RESP line exceeds %d byte limit", maxRESPLineBytes)
-			}
 			buf = append(buf, frag...)
 			return strings.TrimSuffix(strings.TrimSuffix(string(buf), "\n"), "\r"), nil
 		}
-		if !errors.Is(err, bufio.ErrBufferFull) || !isPrefix {
+		if !errors.Is(err, bufio.ErrBufferFull) {
 			return "", err
-		}
-		if len(buf)+len(frag) > maxRESPLineBytes {
-			return "", fmt.Errorf("RESP line exceeds %d byte limit", maxRESPLineBytes)
 		}
 		buf = append(buf, frag...)
 	}

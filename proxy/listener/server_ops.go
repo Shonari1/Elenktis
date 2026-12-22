@@ -87,6 +87,7 @@ func (s *Server) Start(ctx context.Context) error {
 			_ = s.adminServer.Shutdown(shutCtx)
 		}
 		otlpExp.Close()
+		s.mirrors.Close()
 		s.stopPools()
 		s.pool.Close()
 		return <-errCh
@@ -97,6 +98,7 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 		_ = s.httpServer.Close()
 		otlpExp.Close()
+		s.mirrors.Close()
 		s.stopPools()
 		s.pool.Close()
 		return sErr
@@ -130,7 +132,10 @@ func hardenTLSWithCA(base *tls.Config, authority *ca.Authority) *tls.Config {
 			leaf := verifiedChains[0][0]
 			if leaf.SerialNumber != nil {
 				serialHex := strings.ToLower(hex.EncodeToString(leaf.SerialNumber.Bytes()))
-				if authority.IsRevoked(context.Background(), serialHex) {
+				revCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				revoked := authority.IsRevoked(revCtx, serialHex)
+				cancel()
+				if revoked {
 					return fmt.Errorf("client certificate %s revoked", serialHex)
 				}
 			}

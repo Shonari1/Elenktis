@@ -270,10 +270,16 @@ func TestBuildForwardQueryAndSSEPassthrough(t *testing.T) {
 		{Kind: "literal", Value: "events"},
 	}
 	bundle.Manifest.Proxies[0].Requests[0].Authentication = "none"
-	bundle.Manifest.Proxies[0].Requests[0].Signature = "none"
+	bundle.Manifest.Proxies[0].Requests[0].Signature = "disabled"
+	bundle.Manifest.Proxies[0].Requests[0].ContentType = ""
 	bundle.Manifest.Proxies[0].Requests[0].Authorize = nil
 	bundle.Manifest.Proxies[0].Requests[0].Body = nil
 	bundle.Manifest.Proxies[0].Requests[0].ReplayProtection = nil
+	reg, err := blueprint.NewRegistry(bundle.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle.Registry = reg
 
 	srv, err := NewServer(Config{
 		Bundle:              bundle,

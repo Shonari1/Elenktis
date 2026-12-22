@@ -88,6 +88,11 @@ func buildTestBundle(t *testing.T, backendURL, tlsMode, authMode string) *artifa
 		},
 	}
 
+	sigMode := "required"
+	if authMode == "none" {
+		sigMode = "disabled"
+	}
+
 	man := blueprint.Manifest{
 		SchemaVersion: blueprint.ManifestSchemaVersion,
 		Module:        "edge_test",
@@ -134,7 +139,7 @@ func buildTestBundle(t *testing.T, backendURL, tlsMode, authMode string) *artifa
 				Segments:        []blueprint.RouteSegment{{Kind: "literal", Value: "v1"}, {Kind: "literal", Value: "docs"}, {Kind: "param", Value: "id"}},
 				ContentType:     "application/json",
 				Authentication:  authMode,
-				Signature:       "required",
+				Signature:       sigMode,
 				UnknownFields:   "reject",
 				DuplicateFields: "reject",
 				ForwardTo:       "BackendAPI",

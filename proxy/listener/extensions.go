@@ -15,7 +15,6 @@ import (
 	"elenktis/proxy/lifecycle"
 	"elenktis/proxy/normalize"
 	"elenktis/proxy/response"
-	"elenktis/proxy/router"
 	"elenktis/proxy/security"
 	"elenktis/proxy/validation"
 	"elenktis/proxy/websocket"
@@ -114,7 +113,9 @@ func (s *Server) ensurePolicyExtensions(snap *lifecycle.Snapshot) {
 		}
 	}
 	if snap.Proxy.Threat != nil && snap.Proxy.Threat.Enabled {
-		s.threat = security.NewThreatScorer(*snap.Proxy.Threat, nil)
+		ts := security.NewThreatScorer(*snap.Proxy.Threat, nil)
+		ts.SetBackend(s.cfg.ThreatBackend)
+		s.threat = ts
 	} else {
 		s.threat = nil
 	}
@@ -146,7 +147,7 @@ func (s *Server) handleCORSAndThreat(ctx context.Context, w http.ResponseWriter,
 	threat := s.threat
 	s.extMu.RUnlock()
 	if threat != nil {
-		action, delay := threat.Evaluate(clientIP)
+		action, delay := threat.EvaluateContext(ctx, clientIP)
 		switch action {
 		case security.ThreatBlock:
 			return false, http.StatusTooManyRequests, errors.New(errors.CodeRateLimited, http.StatusTooManyRequests, "client temporarily blocked due to repeated violations")
@@ -157,7 +158,7 @@ func (s *Server) handleCORSAndThreat(ctx context.Context, w http.ResponseWriter,
 	return false, 0, nil
 }
 
-func (s *Server) recordThreatForCode(ip, errCode string) {
+func (s *Server) recordThreatForCode(ctx context.Context, ip, errCode string) {
 	s.extMu.RLock()
 	threat := s.threat
 	s.extMu.RUnlock()
@@ -166,13 +167,13 @@ func (s *Server) recordThreatForCode(ip, errCode string) {
 	}
 	switch errCode {
 	case errors.CodeAuthFailed:
-		threat.Record(ip, "auth_fail")
+		threat.RecordContext(ctx, ip, "auth_fail")
 	case errors.CodeSignatureInvalid:
-		threat.Record(ip, "sig_fail")
+		threat.RecordContext(ctx, ip, "sig_fail")
 	case errors.CodeReplayDetected:
-		threat.Record(ip, "replay")
+		threat.RecordContext(ctx, ip, "replay")
 	case errors.CodeMalformedRequest, errors.CodeSchemaInvalid:
-		threat.Record(ip, "schema_probe")
+		threat.RecordContext(ctx, ip, "schema_probe")
 	}
 }
 
@@ -342,35 +343,4 @@ func (s *Server) applyResponseGuards(up *response.UpstreamResponse, route *bluep
 		up.Body = detok
 	}
 	return response.ApplyResponseDLP(up, route.Request.ResponsePolicy)
-}
-
-func (s *Server) evalShadow(norm *normalize.NormalizedRequest) {
-	shadow := s.manager.Shadow()
-	if shadow == nil || norm == nil {
-		return
-	}
-	_, err := router.Match(shadow.Bundle.Registry, shadow.Proxy.Name, norm.Method, norm.CanonicalPath)
-	s.manager.RecordShadowOutcome(err == nil, err != nil)
-}
-
-// InspectSnapshot returns live runtime diagnostics for the isolated /admin/inspect endpoint.
-func (s *Server) InspectSnapshot() map[string]any {
-	s.extMu.RLock()
-	poolViews := make(map[string][]backend.PoolStatus, len(s.pools))
-	for k, p := range s.pools {
-		poolViews[k] = p.Snapshot()
-	}
-	s.extMu.RUnlock()
-	out := map[string]any{
-		"shadow":        s.manager.ShadowStatus(),
-		"backend_pools": poolViews,
-		"recent_spans":  s.spans.Recent(64),
-	}
-	if s.cfg.EdgeHub != nil {
-		out["tunnels"] = s.cfg.EdgeHub.Snapshot()
-	}
-	if s.cfg.CA != nil {
-		out["ca_revoked_count"] = s.cfg.CA.RevokedCount()
-	}
-	return out
 }

@@ -1,0 +1,184 @@
+package listener
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"elenktis/proxy/blueprint"
+	"elenktis/stdlib/network"
+)
+
+const (
+	mirrorQueueCap    = 64
+	mirrorWorkers     = 2
+	mirrorMaxReadBody = 64 << 10
+)
+
+type mirrorJob struct {
+	target            string
+	method            string
+	path              string
+	rawQuery          string
+	headers           http.Header
+	timeout           time.Duration
+	insecureAllowHTTP bool
+}
+
+// MirrorPool asynchronously fires bounded, non-blocking read-only traffic copies to staging backends.
+type MirrorPool struct {
+	jobs         chan mirrorJob
+	allowPrivate bool
+	wg           sync.WaitGroup
+	mu           sync.Mutex
+	closed       bool
+}
+
+// NewMirrorPool starts a bounded worker pool for SSRF-checked GET/HEAD traffic mirroring.
+func NewMirrorPool(allowPrivate bool) *MirrorPool {
+	mp := &MirrorPool{
+		jobs:         make(chan mirrorJob, mirrorQueueCap),
+		allowPrivate: allowPrivate,
+	}
+	for i := 0; i < mirrorWorkers; i++ {
+		mp.wg.Add(1)
+		go mp.worker()
+	}
+	return mp
+}
+
+// Enqueue schedules a mirror copy if the request is read-only (GET/HEAD) and passes sampling.
+// Returns true if enqueued, false if skipped or queue full (never blocks the primary request).
+func (mp *MirrorPool) Enqueue(spec *blueprint.MirrorPolicySpec, method, path, rawQuery string, srcHdrs http.Header) bool {
+	if mp == nil || spec == nil || !spec.Enabled || strings.TrimSpace(spec.Target) == "" {
+		return false
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	if spec.SamplePercent <= 0 {
+		return false
+	}
+	if spec.SamplePercent < 100 && !sampleHit(spec.SamplePercent) {
+		return false
+	}
+	timeout := time.Duration(spec.TimeoutNs)
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	hdrs := make(http.Header)
+	for k, vals := range srcHdrs {
+		lk := strings.ToLower(k)
+		// Strip credentials and hop-by-hop headers before mirroring to staging.
+		if lk == "authorization" || lk == "cookie" || lk == "host" || lk == "content-length" || lk == "connection" {
+			continue
+		}
+		for _, v := range vals {
+			hdrs.Add(k, v)
+		}
+	}
+	hdrs.Set("X-Elenktis-Mirror", "true")
+
+	mp.mu.Lock()
+	if mp.closed {
+		mp.mu.Unlock()
+		return false
+	}
+	select {
+	case mp.jobs <- mirrorJob{
+		target:            spec.Target,
+		method:            method,
+		path:              path,
+		rawQuery:          rawQuery,
+		headers:           hdrs,
+		timeout:           timeout,
+		insecureAllowHTTP: spec.InsecureAllowHTTP,
+	}:
+		mp.mu.Unlock()
+		return true
+	default:
+		mp.mu.Unlock()
+		return false
+	}
+}
+
+// Close stops accepting mirror jobs and waits for in-flight workers to finish.
+func (mp *MirrorPool) Close() {
+	if mp == nil {
+		return
+	}
+	mp.mu.Lock()
+	if mp.closed {
+		mp.mu.Unlock()
+		return
+	}
+	mp.closed = true
+	close(mp.jobs)
+	mp.mu.Unlock()
+	mp.wg.Wait()
+}
+
+func (mp *MirrorPool) worker() {
+	defer mp.wg.Done()
+	for job := range mp.jobs {
+		mp.sendOne(job)
+	}
+}
+
+func (mp *MirrorPool) sendOne(job mirrorJob) {
+	base, err := url.Parse(strings.TrimSpace(job.target))
+	if err != nil || (base.Scheme != "https" && base.Scheme != "http") || base.Hostname() == "" || base.User != nil {
+		return
+	}
+	if base.Scheme == "http" && !job.insecureAllowHTTP && !mp.allowPrivate {
+		return
+	}
+	targetURL := strings.TrimRight(base.Scheme+"://"+base.Host, "/") + job.path
+	if job.rawQuery != "" {
+		targetURL += "?" + job.rawQuery
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), job.timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, job.method, targetURL, nil)
+	if err != nil {
+		return
+	}
+	req.Header = job.headers
+
+	netCfg := network.DefaultConfig()
+	netCfg.AllowPrivateIPs = mp.allowPrivate
+	netCfg.DialTimeout = job.timeout
+	netCfg.RequestTimeout = job.timeout
+
+	client := &http.Client{
+		Timeout: job.timeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: &http.Transport{
+			DialContext: func(dCtx context.Context, netw, addr string) (net.Conn, error) {
+				return network.SafeDialContext(dCtx, netw, addr, netCfg)
+			},
+			TLSClientConfig: network.NewTLSConfig().GoTLSConfig(),
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, mirrorMaxReadBody))
+	_ = resp.Body.Close()
+}
+
+func sampleHit(pct int) bool {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return int(binary.BigEndian.Uint32(b[:])%100) < pct
+}

@@ -49,6 +49,7 @@ type ThreatScorer struct {
 	shards      [threatShards]threatShard
 	maxPerShard int
 	nowFunc     func() time.Time
+	backend     ThreatBackend
 }
 
 // NewThreatScorer creates a bounded sharded adaptive threat scorer.
@@ -99,14 +100,17 @@ func (t *ThreatScorer) Evaluate(ip string) (ThreatAction, time.Duration) {
 	}
 	now := t.nowFunc()
 	s := t.scoreKey("ip:"+ip, now)
+	if s < 0 {
+		return ThreatBlock, 0
+	}
 	if pref := subnetKey(ip); pref != "" {
 		subScore := t.scoreKey("sub:"+pref, now)
+		if subScore < 0 {
+			return ThreatTarpit, time.Duration(t.policy.TarpitDelayNs)
+		}
 		if subScore > s*2 {
 			s = subScore / 2
 		}
-	}
-	if s < 0 {
-		return ThreatBlock, 0
 	}
 	if s >= t.policy.TarpitThreshold {
 		return ThreatTarpit, time.Duration(t.policy.TarpitDelayNs)
@@ -141,10 +145,7 @@ func (t *ThreatScorer) addKey(key string, delta int, now time.Time) int {
 	e, ok := sh.entries[key]
 	if !ok {
 		if len(sh.entries) >= t.maxPerShard {
-			for k := range sh.entries {
-				delete(sh.entries, k)
-				break
-			}
+			t.evictOneLocked(sh, now)
 		}
 		e = &threatEntry{lastSeen: now}
 		sh.entries[key] = e
@@ -157,6 +158,38 @@ func (t *ThreatScorer) addKey(key string, delta int, now time.Time) int {
 		e.blocked = now.Add(time.Duration(t.policy.CooldownNs))
 	}
 	return e.score
+}
+
+func (t *ThreatScorer) evictOneLocked(sh *threatShard, now time.Time) {
+	var bestKey string
+	var bestScore int
+	var bestLast time.Time
+	var bestBlocked time.Time
+	foundUnblocked := false
+	for k, e := range sh.entries {
+		isBlocked := !e.blocked.IsZero() && now.Before(e.blocked)
+		if !isBlocked {
+			t.decayLocked(e, now)
+			if e.score == 0 {
+				delete(sh.entries, k)
+				return
+			}
+			if !foundUnblocked || e.score < bestScore || (e.score == bestScore && e.lastSeen.Before(bestLast)) {
+				foundUnblocked = true
+				bestKey = k
+				bestScore = e.score
+				bestLast = e.lastSeen
+			}
+			continue
+		}
+		if !foundUnblocked && (bestKey == "" || e.blocked.Before(bestBlocked)) {
+			bestKey = k
+			bestBlocked = e.blocked
+		}
+	}
+	if bestKey != "" {
+		delete(sh.entries, bestKey)
+	}
 }
 
 func (t *ThreatScorer) scoreKey(key string, now time.Time) int {

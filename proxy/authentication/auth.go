@@ -59,6 +59,7 @@ type IntrospectorFunc func(ctx context.Context, token string) (*Identity, error)
 // Config configures proxy authentication adapters.
 type Config struct {
 	JWT            *JWTConfig
+	JWKS           *JWKSCache
 	Sessions       *SessionStore
 	Introspector   IntrospectorFunc
 	AllowedOrigins []string
@@ -170,8 +171,12 @@ func (a *Authenticator) Authenticate(ctx context.Context, mode string, r *http.R
 }
 
 func (a *Authenticator) verifyJWT(token string, now time.Time) (*Identity, error) {
-	if a.cfg.JWT == nil {
+	if a.cfg.JWT == nil && a.cfg.JWKS == nil {
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "JWT verification keys unconfigured")
+	}
+	jwtCfg := a.cfg.JWT
+	if jwtCfg == nil {
+		jwtCfg = &JWTConfig{}
 	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
@@ -191,7 +196,7 @@ func (a *Authenticator) verifyJWT(token string, now time.Time) (*Identity, error
 	if hdr.Alg == "" || strings.EqualFold(hdr.Alg, "none") {
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "unsecured JWT alg=none rejected")
 	}
-	if len(a.cfg.JWT.AllowedAlgs) > 0 && !a.cfg.JWT.AllowedAlgs[hdr.Alg] {
+	if len(jwtCfg.AllowedAlgs) > 0 && !jwtCfg.AllowedAlgs[hdr.Alg] {
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "disallowed JWT signing algorithm")
 	}
 
@@ -200,7 +205,11 @@ func (a *Authenticator) verifyJWT(token string, now time.Time) (*Identity, error
 	if err != nil {
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "invalid JWT signature encoding")
 	}
-	if err := verifyJWTSig(a.cfg.JWT, hdr.Alg, hdr.Kid, signingInput, sigBytes); err != nil {
+	effective := jwtCfg
+	if a.cfg.JWKS != nil {
+		effective = mergeJWTKeys(jwtCfg, a.cfg.JWKS)
+	}
+	if err := verifyJWTSig(effective, hdr.Alg, hdr.Kid, signingInput, sigBytes); err != nil {
 		return nil, err
 	}
 
@@ -212,8 +221,8 @@ func (a *Authenticator) verifyJWT(token string, now time.Time) (*Identity, error
 	if err := json.Unmarshal(claimBytes, &claims); err != nil {
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "invalid JWT claims JSON")
 	}
-	skew := a.cfg.JWT.ClockSkew
-	if !a.cfg.JWT.HasClockSkew && skew <= 0 {
+	skew := jwtCfg.ClockSkew
+	if !jwtCfg.HasClockSkew && skew <= 0 {
 		skew = 5 * time.Second
 	} else if skew < 0 {
 		skew = 0
@@ -225,10 +234,10 @@ func (a *Authenticator) verifyJWT(token string, now time.Time) (*Identity, error
 	if nbf, ok := numClaim(claims["nbf"]); ok && now.Unix()+int64(skew.Seconds()) < nbf {
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "JWT not yet valid")
 	}
-	if a.cfg.JWT.Issuer != "" && strClaim(claims["iss"]) != a.cfg.JWT.Issuer {
+	if jwtCfg.Issuer != "" && strClaim(claims["iss"]) != jwtCfg.Issuer {
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "JWT issuer mismatch")
 	}
-	if a.cfg.JWT.Audience != "" && !audMatches(claims["aud"], a.cfg.JWT.Audience) {
+	if jwtCfg.Audience != "" && !audMatches(claims["aud"], jwtCfg.Audience) {
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "JWT audience mismatch")
 	}
 	sub := strClaim(claims["sub"])
@@ -247,15 +256,35 @@ func (a *Authenticator) verifyJWT(token string, now time.Time) (*Identity, error
 	}, nil
 }
 
+func mergeJWTKeys(base *JWTConfig, jwks *JWKSCache) *JWTConfig {
+	ml65, ml87, hm := jwks.Snapshot()
+	cp := *base
+	cp.MLDSA65Keys = mergeKeyMap(base.MLDSA65Keys, ml65)
+	cp.MLDSA87Keys = mergeKeyMap(base.MLDSA87Keys, ml87)
+	cp.HMACSecrets = mergeKeyMap(base.HMACSecrets, hm)
+	return &cp
+}
+
+func mergeKeyMap(static, dynamic map[string][]byte) map[string][]byte {
+	out := make(map[string][]byte, len(static)+len(dynamic))
+	for k, v := range static {
+		out[k] = v
+	}
+	for k, v := range dynamic {
+		out[k] = v
+	}
+	return out
+}
+
 func verifyJWTSig(cfg *JWTConfig, alg, kid string, input, sig []byte) error {
-	switch alg {
-	case "MLDSA65", "ml-dsa-65":
+	switch strings.ToUpper(strings.TrimSpace(alg)) {
+	case "MLDSA65", "ML-DSA-65":
 		pub, ok := cfg.MLDSA65Keys[kid]
 		if !ok || !elcrypto.MLDSA65Verify(pub, input, sig) {
 			return errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "invalid JWT ML-DSA-65 signature")
 		}
 		return nil
-	case "MLDSA87", "ml-dsa-87":
+	case "MLDSA87", "ML-DSA-87":
 		pub, ok := cfg.MLDSA87Keys[kid]
 		if !ok || !elcrypto.MLDSA87Verify(pub, input, sig) {
 			return errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "invalid JWT ML-DSA-87 signature")

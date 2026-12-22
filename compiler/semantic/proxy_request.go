@@ -133,6 +133,7 @@ func (v *validator) validateRequest(req *ast.RequestDecl, hasDefaultBackend bool
 		v.err("ELEN-PRX-0011", fmt.Sprintf("request %q defines a body schema without 'content_type'", req.Name), req.Body.Span)
 	}
 	v.validateSchemas(req)
+	v.validatePolicyBlocks("request "+req.Name, req.Policies, requestPolicySchemas, nil)
 	replayEnabled := v.validateReplay(req)
 	if sigMode == "required" && req.Replay != nil && !replayEnabled {
 		v.err("ELEN-PRX-0012", fmt.Sprintf("request %q requires signatures while replay_protection is disabled", req.Name), sigSpan)

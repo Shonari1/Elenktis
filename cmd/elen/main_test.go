@@ -225,7 +225,7 @@ func TestCLIProxyRuntimeConfigAndValidation(t *testing.T) {
 	if len(cfg.TrustedProxies) != 2 || cfg.CircuitBreakerFailures != 4 {
 		t.Fatalf("unexpected loaded runtime config: %+v", cfg)
 	}
-	if _, err := buildAuthenticatorFromConfig(cfg, false, false); err != nil {
+	if _, err := buildAuthenticatorFromConfig(cfg, nil, false, false); err != nil {
 		t.Fatalf("expected valid authenticator from config, got %v", err)
 	}
 	if err := validateEndpointURL("http://replay.internal", false, "replay"); err == nil {

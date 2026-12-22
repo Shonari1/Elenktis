@@ -60,7 +60,7 @@ pub proxy Edge {
     listen = "127.0.0.1:9444"
     use_backend = Up
     limits {
-        max_header_bytes = 4KB
+        max_header_bytes = 16KB
         max_body_bytes = 4KB
         max_response_bytes = 4KB
         max_concurrent_requests = 16

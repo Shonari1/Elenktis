@@ -1,3 +1,4 @@
+import { canonicalJSONStringify, canonicalizeAndSortHeaders, sortHeaders } from "./canonical.ts";
 import { signRfc9421Request } from "./rfc9421.ts";
 import {
   buildRequestAbortSignal,
@@ -215,12 +216,9 @@ export class FrontmanClient {
     isStream: boolean,
   ): Promise<{ url: string; headers: Readonly<Record<string, string>>; bodyBytes?: Uint8Array }> {
     const { route, input, url } = prepared;
-    const headers: Record<string, string> = {};
-    if (input.headers) {
-      for (const [k, v] of Object.entries(input.headers)) {
-        if (v !== undefined) headers[k] = v;
-      }
-    }
+    const headers: Record<string, string> = input.headers
+      ? canonicalizeAndSortHeaders(input.headers)
+      : {};
     if (isStream && !hasHeaderCaseInsensitive(headers, "accept")) {
       headers["Accept"] = "text/event-stream";
     }
@@ -241,7 +239,7 @@ export class FrontmanClient {
     let bodyBytes: Uint8Array | undefined;
     const hasBodyFields = (route.body?.length ?? 0) > 0;
     if (input.body !== undefined || hasBodyFields) {
-      bodyBytes = new TextEncoder().encode(JSON.stringify(input.body ?? {}));
+      bodyBytes = new TextEncoder().encode(canonicalJSONStringify(input.body ?? {}));
       if (!hasHeaderCaseInsensitive(headers, "content-type")) {
         headers["Content-Type"] = route.content_type || "application/json";
       }
@@ -271,7 +269,7 @@ export class FrontmanClient {
       return { url, headers: signed.headers, bodyBytes: signed.bodyBytes };
     }
     headers["X-Elenktis-Request-Id"] = route.id;
-    return { url, headers: Object.freeze({ ...headers }), bodyBytes };
+    return { url, headers: Object.freeze(sortHeaders(headers)), bodyBytes };
   }
 
   private resolveRetryPolicy(route: PublicRoute, opt: RetryPolicy | false | undefined): Required<RetryPolicy> {

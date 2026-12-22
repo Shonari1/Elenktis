@@ -54,7 +54,7 @@ func TestMeshSessionRoundTripAndReplay(t *testing.T) {
 	if err := tx.Rotate(2, shared2); err != nil {
 		t.Fatalf("Rotate: %v", err)
 	}
-	if tx.NeedsRotation(time.Now().Add(20 * time.Minute)) != true {
+	if tx.NeedsRotation(time.Now().Add(20*time.Minute)) != true {
 		t.Fatalf("expected NeedsRotation=true after interval")
 	}
 }
@@ -66,6 +66,31 @@ func TestEdgeHubChallengeAuth(t *testing.T) {
 	}
 	hub := NewEdgeHub(map[string][]byte{"conn-1": pub})
 	defer hub.Close()
+	// 1. Raw challenge signature (unbound to connector_id/backend) must be rejected.
+	cBad1, cBad2 := net.Pipe()
+	badDone := make(chan struct{})
+	go func() {
+		hub.handleConnector(cBad1)
+		close(badDone)
+	}()
+	var badCh [32]byte
+	if _, err := cBad2.Read(badCh[:]); err != nil {
+		t.Fatalf("read bad challenge: %v", err)
+	}
+	rawSig, err := elcrypto.MLDSA65Sign(priv, badCh[:])
+	if err != nil {
+		t.Fatalf("sign raw: %v", err)
+	}
+	badReq, _ := json.Marshal(RegistrationHello{ConnectorID: "conn-1", Backend: "orders", Signature: rawSig})
+	_ = cBad2.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_, _ = cBad2.Write(badReq)
+	_ = cBad2.Close()
+	<-badDone
+	if snaps := hub.Snapshot(); len(snaps) != 0 {
+		t.Fatalf("expected unbound raw challenge signature rejected, got %+v", snaps)
+	}
+
+	// 2. Signature bound to connector_id and backend via connectorAuthTranscript must register.
 	c1, c2 := net.Pipe()
 	defer c2.Close()
 
@@ -78,7 +103,8 @@ func TestEdgeHubChallengeAuth(t *testing.T) {
 	if _, err := c2.Read(ch[:]); err != nil {
 		t.Fatalf("read challenge: %v", err)
 	}
-	sig, err := elcrypto.MLDSA65Sign(priv, ch[:])
+	transcript := connectorAuthTranscript(ch, "conn-1", "orders")
+	sig, err := elcrypto.MLDSA65Sign(priv, transcript)
 	if err != nil {
 		t.Fatalf("sign: %v", err)
 	}

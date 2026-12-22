@@ -90,11 +90,20 @@ func (e *OTLPExporter) Close() {
 	})
 }
 
-// Flush immediately pushes one OTLP/HTTP JSON resourceMetrics batch to the configured collector.
+// Flush immediately pushes metrics and traces independently so a metrics failure does not block traces.
 func (e *OTLPExporter) Flush(ctx context.Context) error {
 	if e == nil || e.reg == nil {
 		return nil
 	}
+	metricsErr := e.flushMetrics(ctx)
+	tracesErr := e.flushTraces(ctx)
+	if metricsErr != nil {
+		return metricsErr
+	}
+	return tracesErr
+}
+
+func (e *OTLPExporter) flushMetrics(ctx context.Context) error {
 	payload := e.buildPayload(time.Now().UTC())
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -120,7 +129,7 @@ func (e *OTLPExporter) Flush(ctx context.Context) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("OTLP metrics export failed with status %d", resp.StatusCode)
 	}
-	return e.flushTraces(ctx)
+	return nil
 }
 
 func (e *OTLPExporter) flushTraces(ctx context.Context) error {
@@ -164,6 +173,7 @@ func (e *OTLPExporter) flushTraces(ctx context.Context) error {
 		}},
 	})
 	if err != nil {
+		e.cfg.Spans.Prepend(spans)
 		return err
 	}
 	ep := strings.TrimRight(strings.TrimSpace(e.cfg.Endpoint), "/")
@@ -173,6 +183,7 @@ func (e *OTLPExporter) flushTraces(ctx context.Context) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep, bytes.NewReader(raw))
 	if err != nil {
+		e.cfg.Spans.Prepend(spans)
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -181,10 +192,12 @@ func (e *OTLPExporter) flushTraces(ctx context.Context) error {
 	}
 	resp, err := e.client.Do(req)
 	if err != nil {
+		e.cfg.Spans.Prepend(spans)
 		return err
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		e.cfg.Spans.Prepend(spans)
 		return fmt.Errorf("OTLP traces export failed with status %d", resp.StatusCode)
 	}
 	return nil

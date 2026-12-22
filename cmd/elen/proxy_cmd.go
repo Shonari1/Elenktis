@@ -31,6 +31,24 @@ func cmdProxy(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 		return cmdProxyStateServer(rest, stdout, stderr, jsonMode)
 	case "test":
 		return cmdProxyTest(rest, stdout, stderr, jsonMode)
+	case "init":
+		return cmdProxyInit(rest, stdout, stderr, jsonMode)
+	case "diff":
+		return cmdProxyDiff(rest, stdout, stderr, jsonMode)
+	case "client-gen":
+		return cmdProxyClientGen(rest, stdout, stderr, jsonMode)
+	case "doctor":
+		return cmdProxyDoctor(rest, stdout, stderr, jsonMode)
+	case "lint":
+		return cmdProxyLint(rest, stdout, stderr, jsonMode)
+	case "openapi":
+		return cmdProxyOpenAPI(rest, stdout, stderr, jsonMode)
+	case "shadow":
+		return cmdProxyAdminAction("shadow", rest, stdout, stderr, jsonMode)
+	case "promote":
+		return cmdProxyAdminAction("promote", rest, stdout, stderr, jsonMode)
+	case "rollback":
+		return cmdProxyAdminAction("rollback", rest, stdout, stderr, jsonMode)
 	default:
 		return emitUsageError(stderr, jsonMode, "proxy "+sub, fmt.Sprintf("unknown proxy subcommand %q", sub))
 	}

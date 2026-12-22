@@ -96,23 +96,33 @@ func (v *validator) validateBackend(decl *ast.BackendDecl) {
 			}
 		}
 	}
-	if originVal == "" {
+	v.validatePolicyBlocks("backend "+decl.Name, decl.Policies, backendPolicySchemas, map[string]bool{"origin_pool": true})
+	hasOriginPool := false
+	for _, blk := range decl.Policies {
+		if blk.Name == "origin_pool" {
+			hasOriginPool = true
+			break
+		}
+	}
+	if originVal == "" && !hasOriginPool {
 		v.err("ELEN-PRX-0002", fmt.Sprintf("backend %q is missing required 'origin' URL", decl.Name), decl.Span)
-	} else if u, err := parseBackendOrigin(originVal); err != nil {
-		v.err("ELEN-PRX-0002", fmt.Sprintf("backend %q invalid origin: %v", decl.Name, err), originSpan)
-	} else {
-		effTLS := tlsVal
-		if effTLS == "" {
-			effTLS = "required"
-		}
-		if u.Scheme == "https" && effTLS == "disabled" {
-			v.err("ELEN-PRX-0003", fmt.Sprintf("backend %q has https origin with tls = disabled", decl.Name), tlsSpan)
-		}
-		if u.Scheme == "http" {
-			if effTLS == "required" || effTLS == "optional" {
-				v.err("ELEN-PRX-0003", fmt.Sprintf("backend %q uses plaintext http:// with tls = %s", decl.Name, effTLS), originSpan)
-			} else if !isLoopbackHost(u.Hostname()) && !insecureHTTP {
-				v.err("ELEN-PRX-0003", fmt.Sprintf("backend %q plaintext http:// forbidden for non-loopback host %q", decl.Name, u.Hostname()), originSpan)
+	} else if originVal != "" {
+		if u, err := parseBackendOrigin(originVal); err != nil {
+			v.err("ELEN-PRX-0002", fmt.Sprintf("backend %q invalid origin: %v", decl.Name, err), originSpan)
+		} else {
+			effTLS := tlsVal
+			if effTLS == "" {
+				effTLS = "required"
+			}
+			if u.Scheme == "https" && effTLS == "disabled" {
+				v.err("ELEN-PRX-0003", fmt.Sprintf("backend %q has https origin with tls = disabled", decl.Name), tlsSpan)
+			}
+			if u.Scheme == "http" {
+				if effTLS == "required" || effTLS == "optional" {
+					v.err("ELEN-PRX-0003", fmt.Sprintf("backend %q uses plaintext http:// with tls = %s", decl.Name, effTLS), originSpan)
+				} else if !isLoopbackHost(u.Hostname()) && !insecureHTTP {
+					v.err("ELEN-PRX-0003", fmt.Sprintf("backend %q plaintext http:// forbidden for non-loopback host %q", decl.Name, u.Hostname()), originSpan)
+				}
 			}
 		}
 	}
@@ -146,11 +156,14 @@ func (v *validator) validateProxy(decl *ast.ProxyDecl) {
 	if !hasListen {
 		v.err("ELEN-PRX-0005", fmt.Sprintf("proxy %q is missing required 'listen' address", decl.Name), decl.Span)
 	}
+	var maxHeaderBytes uint64
+	var maxHeaderSpan source.Span
 	if decl.Limits == nil {
 		v.err("ELEN-PRX-0006", fmt.Sprintf("proxy %q is missing mandatory 'limits' block", decl.Name), decl.Span)
 	} else {
-		v.validateLimits(decl.Name, decl.Limits)
+		maxHeaderBytes, maxHeaderSpan = v.validateLimits(decl.Name, decl.Limits)
 	}
+	v.validatePolicyBlocks("proxy "+decl.Name, decl.Policies, proxyPolicySchemas, nil)
 	seenHooks := make(map[string]source.Span)
 	for _, hk := range decl.Hooks {
 		if !allowedHookStages[hk.Stage] {
@@ -180,10 +193,24 @@ func (v *validator) validateProxy(decl *ast.ProxyDecl) {
 			routes = append(routes, pr)
 		}
 	}
+	if maxHeaderBytes > 0 && maxHeaderBytes < 8000 {
+		for _, req := range decl.Requests {
+			for _, prop := range req.Properties {
+				if prop.Name == "signature" {
+					if mode, ok := extractIdentOrString(prop.Value); ok && mode == "required" {
+						v.err("ELEN-PRX-0006", fmt.Sprintf("proxy %q limits.max_header_bytes (%d) must be at least 8000 when request %q requires signatures", decl.Name, maxHeaderBytes, req.Name), maxHeaderSpan)
+						break
+					}
+				}
+			}
+		}
+	}
 }
 
-func (v *validator) validateLimits(proxyName string, lim *ast.LimitsDecl) {
+func (v *validator) validateLimits(proxyName string, lim *ast.LimitsDecl) (uint64, source.Span) {
 	v.checkDuplicateProps("limits", lim.Properties)
+	var maxHeaderBytes uint64
+	var maxHeaderSpan source.Span
 	for _, p := range lim.Properties {
 		v.validateExpr(p.Value)
 		if !allowedLimitProps[p.Name] {
@@ -196,8 +223,13 @@ func (v *validator) validateLimits(proxyName string, lim *ast.LimitsDecl) {
 				v.err("ELEN-PRX-0006", fmt.Sprintf("proxy %q limits.%s must be positive", proxyName, p.Name), p.Span)
 			}
 		case "max_header_bytes", "max_body_bytes", "max_response_bytes", "max_query_bytes", "max_body", "max_hook_memory":
-			if sz, ok := extractSizeOrUint(p.Value); ok && sz == 0 {
-				v.err("ELEN-PRX-0006", fmt.Sprintf("proxy %q limits.%s must be greater than zero", proxyName, p.Name), p.Span)
+			if sz, ok := extractSizeOrUint(p.Value); ok {
+				if sz == 0 {
+					v.err("ELEN-PRX-0006", fmt.Sprintf("proxy %q limits.%s must be greater than zero", proxyName, p.Name), p.Span)
+				} else if p.Name == "max_header_bytes" {
+					maxHeaderBytes = sz
+					maxHeaderSpan = p.Span
+				}
 			} else if n, ok := extractIntLit(p.Value); ok && n <= 0 {
 				v.err("ELEN-PRX-0006", fmt.Sprintf("proxy %q limits.%s must be greater than zero", proxyName, p.Name), p.Span)
 			}
@@ -207,8 +239,16 @@ func (v *validator) validateLimits(proxyName string, lim *ast.LimitsDecl) {
 			}
 		}
 	}
+	return maxHeaderBytes, maxHeaderSpan
 }
 
 func (v *validator) err(code, msg string, span source.Span) {
 	v.diags.Add(source.NewDiagnostic(code, source.SeverityError, msg, span))
+}
+
+func extractIdentOrString(e ast.Expr) (string, bool) {
+	if id, ok := e.(*ast.IdentExpr); ok {
+		return id.Name, true
+	}
+	return extractStringLit(e)
 }

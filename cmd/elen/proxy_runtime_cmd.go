@@ -14,6 +14,7 @@ import (
 	"elenktis/compiler/artifact"
 	"elenktis/compiler/source"
 	"elenktis/proxy/artifacts"
+	"elenktis/proxy/authentication"
 	"elenktis/proxy/listener"
 	"elenktis/proxy/observability"
 	"elenktis/proxy/transport"
@@ -59,6 +60,7 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	sessionURL, sessionToken := "", os.Getenv("ELEN_SESSION_TOKEN")
 	otlpEndpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
 	configPath, publisherKeyB64 := "", ""
+	jwksURL, jwksRefreshStr := os.Getenv("ELEN_JWKS_URL"), ""
 	subjectSalt := os.Getenv("ELEN_SUBJECT_SALT")
 	var trustedProxyFlags []string
 	devHTTP, allowPriv, rateLimitFailOpen := false, false, false
@@ -128,6 +130,10 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 			configPath = val
 		case func() bool { v, ok := consumeFlagVal("--publisher-key"); val = v; return ok }():
 			publisherKeyB64 = val
+		case func() bool { v, ok := consumeFlagVal("--jwks-url"); val = v; return ok }():
+			jwksURL = val
+		case func() bool { v, ok := consumeFlagVal("--jwks-refresh"); val = v; return ok }():
+			jwksRefreshStr = val
 		case func() bool { v, ok := consumeFlagVal("--proxy"); val = v; return ok }():
 			proxyName = val
 		case func() bool { v, ok := consumeFlagVal("--tls-cert"); val = v; return ok }():
@@ -191,6 +197,12 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	if publisherKeyB64 == "" {
 		publisherKeyB64 = rtCfg.PublisherPublicKeyB64
 	}
+	if jwksURL == "" {
+		jwksURL = rtCfg.JWKSURL
+	}
+	if jwksRefreshStr == "" {
+		jwksRefreshStr = rtCfg.JWKSRefresh
+	}
 	trustedProxies := append(append([]string(nil), rtCfg.TrustedProxies...), trustedProxyFlags...)
 
 	tlsCfg, err := buildTLSServerConfig(tlsCert, tlsKey, "public")
@@ -244,7 +256,26 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 		}
 	}
 
-	auth, err := buildAuthenticatorFromConfig(rtCfg, backends.SessionStore, devHTTP, allowPriv)
+	var jwksCache *authentication.JWKSCache
+	if strings.TrimSpace(jwksURL) != "" {
+		if err := validateEndpointURL(jwksURL, devHTTP, "jwks"); err != nil {
+			return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", err.Error())
+		}
+		var refreshDur time.Duration
+		if strings.TrimSpace(jwksRefreshStr) != "" {
+			refreshDur, err = time.ParseDuration(jwksRefreshStr)
+			if err != nil || refreshDur <= 0 {
+				return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", "invalid --jwks-refresh duration")
+			}
+		}
+		jwksCache = authentication.NewJWKSCache(authentication.JWKSConfig{
+			URL:             strings.TrimSpace(jwksURL),
+			RefreshInterval: refreshDur,
+			AllowPrivateIPs: allowPriv,
+		})
+	}
+
+	auth, err := buildAuthenticatorFromConfigWithJWKS(rtCfg, backends.SessionStore, jwksCache, devHTTP, allowPriv)
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", err.Error())
 	}
@@ -329,6 +360,10 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if jwksCache != nil {
+		jwksCache.Start(ctx)
+		defer jwksCache.Close()
+	}
 	if err := srv.Start(ctx); err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-PRX-0015", err.Error())
 	}

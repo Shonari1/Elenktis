@@ -44,6 +44,30 @@ func TestPostQuantumCryptoPrimitives(t *testing.T) {
 	if _, err := RandomBytes(-1); err == nil {
 		t.Fatalf("expected negative random bytes error")
 	}
+
+	// FIPS 202 empty-string KAT vectors for SHA3-256, SHA3-512, SHAKE128, SHAKE256.
+	if got := hex.EncodeToString(SHA3_256(nil)); got != "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a" {
+		t.Fatalf("unexpected empty SHA3-256: %s", got)
+	}
+	wantEmpty512 := "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a6" +
+		"15b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26"
+	if got := hex.EncodeToString(SHA3_512(nil)); got != wantEmpty512 {
+		t.Fatalf("unexpected empty SHA3-512: %s", got)
+	}
+	var sh128 [32]byte
+	s128 := newSHAKE128()
+	s128.Read(sh128[:])
+	s128.wipe()
+	if got := hex.EncodeToString(sh128[:]); got != "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26" {
+		t.Fatalf("unexpected empty SHAKE128: %s", got)
+	}
+	var sh256 [64]byte
+	shake256Multi(sh256[:])
+	wantSh256 := "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f" +
+		"d75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be"
+	if got := hex.EncodeToString(sh256[:]); got != wantSh256 {
+		t.Fatalf("unexpected empty SHAKE256: %s", got)
+	}
 }
 
 func TestMLDSAAndMLKEMRoundTrip(t *testing.T) {

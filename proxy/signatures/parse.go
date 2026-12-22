@@ -73,7 +73,11 @@ func parseSignatureInput(hdr string) (*parsedSigInput, error) {
 		comps = append(comps, item[1:len(item)-1])
 	}
 
-	parts, err := splitSigParams(rest[closeIdx+1:])
+	trailing := strings.TrimSpace(rest[closeIdx+1:])
+	if trailing != "" && !strings.HasPrefix(trailing, ";") {
+		return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "expected ';' before Signature-Input parameters")
+	}
+	parts, err := splitSigParams(trailing)
 	if err != nil {
 		return nil, err
 	}

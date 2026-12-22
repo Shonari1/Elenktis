@@ -114,16 +114,20 @@ func (sr *SecureResolver) LookupIPs(ctx context.Context, host string, cfg Config
 	}
 	sr.mu.Lock()
 	if _, exists := sr.cache[host]; !exists && len(sr.cache) >= maxDNSCacheEntries {
+		var earliestKey string
+		var earliestExp time.Time
 		for k, v := range sr.cache {
 			if !now.Before(v.expiresAt) {
 				delete(sr.cache, k)
+				continue
+			}
+			if earliestKey == "" || v.expiresAt.Before(earliestExp) {
+				earliestKey = k
+				earliestExp = v.expiresAt
 			}
 		}
-		if len(sr.cache) >= maxDNSCacheEntries {
-			for k := range sr.cache {
-				delete(sr.cache, k)
-				break
-			}
+		if len(sr.cache) >= maxDNSCacheEntries && earliestKey != "" {
+			delete(sr.cache, earliestKey)
 		}
 	}
 	sr.cache[host] = cachedDNS{ips: filtered, expiresAt: now.Add(ttl)}
@@ -148,14 +152,54 @@ type dohResponse struct {
 }
 
 func (sr *SecureResolver) queryDoH(ctx context.Context, host string) ([]net.IP, time.Duration, error) {
-	ips, ttl, err := sr.queryDoHType(ctx, host, "A")
-	if err != nil {
-		return nil, 0, err
+	return queryDualStack(
+		func() ([]net.IP, time.Duration, error) { return sr.queryDoHType(ctx, host, "A") },
+		func() ([]net.IP, time.Duration, error) { return sr.queryDoHType(ctx, host, "AAAA") },
+	)
+}
+
+func queryDualStack(queryA, queryAAAA func() ([]net.IP, time.Duration, error)) ([]net.IP, time.Duration, error) {
+	type res struct {
+		ips []net.IP
+		ttl time.Duration
+		err error
 	}
-	if len(ips) > 0 {
-		return ips, ttl, nil
+	chA := make(chan res, 1)
+	chAAAA := make(chan res, 1)
+	go func() {
+		ips, ttl, err := queryA()
+		chA <- res{ips, ttl, err}
+	}()
+	go func() {
+		ips, ttl, err := queryAAAA()
+		chAAAA <- res{ips, ttl, err}
+	}()
+	rA := <-chA
+	rAAAA := <-chAAAA
+	var merged []net.IP
+	ttl := 300 * time.Second
+	if rA.err == nil && len(rA.ips) > 0 {
+		merged = append(merged, rA.ips...)
+		if rA.ttl > 0 && rA.ttl < ttl {
+			ttl = rA.ttl
+		}
 	}
-	return sr.queryDoHType(ctx, host, "AAAA")
+	if rAAAA.err == nil && len(rAAAA.ips) > 0 {
+		merged = append(merged, rAAAA.ips...)
+		if rAAAA.ttl > 0 && rAAAA.ttl < ttl {
+			ttl = rAAAA.ttl
+		}
+	}
+	if len(merged) > 0 {
+		return merged, ttl, nil
+	}
+	if rA.err != nil {
+		return nil, 0, rA.err
+	}
+	if rAAAA.err != nil {
+		return nil, 0, rAAAA.err
+	}
+	return nil, ttl, nil
 }
 
 func (sr *SecureResolver) queryDoHType(ctx context.Context, host, qtype string) ([]net.IP, time.Duration, error) {
@@ -202,16 +246,12 @@ func (sr *SecureResolver) queryDoHType(ctx context.Context, host, qtype string) 
 	return ips, time.Duration(minTTL) * time.Second, nil
 }
 
-// queryDoT sends a length-prefixed RFC 7858 DNS query (A with AAAA fallback) over TLS 1.3 port 853.
+// queryDoT sends length-prefixed RFC 7858 DNS queries (A and AAAA) over TLS 1.3 port 853.
 func (sr *SecureResolver) queryDoT(ctx context.Context, host string) ([]net.IP, time.Duration, error) {
-	ips, ttl, err := sr.queryDoTType(ctx, host, 1)
-	if err != nil {
-		return nil, 0, err
-	}
-	if len(ips) > 0 {
-		return ips, ttl, nil
-	}
-	return sr.queryDoTType(ctx, host, 28)
+	return queryDualStack(
+		func() ([]net.IP, time.Duration, error) { return sr.queryDoTType(ctx, host, 1) },
+		func() ([]net.IP, time.Duration, error) { return sr.queryDoTType(ctx, host, 28) },
+	)
 }
 
 func (sr *SecureResolver) queryDoTType(ctx context.Context, host string, qtype uint16) ([]net.IP, time.Duration, error) {
@@ -230,7 +270,7 @@ func (sr *SecureResolver) queryDoTType(ctx context.Context, host string, qtype u
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
 
-	pkt := buildDNSQueryPacket(host, qtype)
+	pkt, txID := buildDNSQueryPacket(host, qtype)
 	var lenBuf [2]byte
 	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(pkt)))
 	if _, err := conn.Write(append(lenBuf[:], pkt...)); err != nil {
@@ -243,10 +283,10 @@ func (sr *SecureResolver) queryDoTType(ctx context.Context, host string, qtype u
 	if _, err := io.ReadFull(conn, resp); err != nil {
 		return nil, 0, err
 	}
-	return parseDNSIPAnswers(resp)
+	return parseDNSIPAnswers(resp, txID)
 }
 
-func buildDNSQueryPacket(host string, qtype uint16) []byte {
+func buildDNSQueryPacket(host string, qtype uint16) ([]byte, [2]byte) {
 	var txID [2]byte
 	_, _ = rand.Read(txID[:])
 	var pkt []byte
@@ -259,12 +299,15 @@ func buildDNSQueryPacket(host string, qtype uint16) []byte {
 		pkt = append(pkt, label...)
 	}
 	pkt = append(pkt, 0x00, byte(qtype>>8), byte(qtype), 0x00, 0x01)
-	return pkt
+	return pkt, txID
 }
 
-func parseDNSIPAnswers(msg []byte) ([]net.IP, time.Duration, error) {
+func parseDNSIPAnswers(msg []byte, expectedTxID [2]byte) ([]net.IP, time.Duration, error) {
 	if len(msg) < 12 {
 		return nil, 0, fmt.Errorf("short DNS response")
+	}
+	if msg[0] != expectedTxID[0] || msg[1] != expectedTxID[1] {
+		return nil, 0, fmt.Errorf("DNS transaction ID mismatch")
 	}
 	qd := int(binary.BigEndian.Uint16(msg[4:6]))
 	an := int(binary.BigEndian.Uint16(msg[6:8]))

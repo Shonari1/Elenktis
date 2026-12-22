@@ -137,7 +137,7 @@ func TestTransportCircuitBreakerOpensAndRecovers(t *testing.T) {
 	}, 1024); probeErr == nil || !strings.Contains(probeErr.Error(), "ELEN_PROXY_BAD_UPSTREAM") {
 		t.Fatalf("expected half-open probe to attempt dial and return 502, got %v", probeErr)
 	}
-	_ = upHits
+	_ = upHits.Load()
 }
 
 func TestTransportHTTP2AndSSEStream(t *testing.T) {

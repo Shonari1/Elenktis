@@ -1,3 +1,4 @@
+import { collectHeaderIssues, compareCodeUnits } from "./canonical.ts";
 import { evalPredicate } from "./predicate.ts";
 import {
   FrontmanError,
@@ -13,6 +14,7 @@ export { evalPredicate };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FORBIDDEN_MANIFEST_KEYS = new Set(["backends", "listen", "use_backend", "hooks", "forward_to", "authorize"]);
+const UNSAFE_PARAM_RE = /[\r\n\0]/;
 
 export function assertPublicManifest(raw: unknown): PublicManifest {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -41,6 +43,19 @@ export function assertPublicManifest(raw: unknown): PublicManifest {
   return raw as PublicManifest;
 }
 
+function encodePathParam(name: string, val: unknown, issues: ValidationIssue[]): string {
+  if (val === undefined || val === null || String(val) === "") {
+    issues.push({ location: "params", field: name, message: `missing required path parameter ${name}` });
+    return "missing";
+  }
+  const s = String(val);
+  if (s === "." || s === ".." || UNSAFE_PARAM_RE.test(s)) {
+    issues.push({ location: "params", field: name, message: `invalid path parameter ${name}` });
+    return "invalid";
+  }
+  return encodeURIComponent(s);
+}
+
 export function buildCanonicalTarget(
   route: PublicRoute,
   input: RouteCallInput,
@@ -54,31 +69,20 @@ export function buildCanonicalTarget(
       if (seg.kind === "literal") {
         parts.push(seg.value);
       } else {
-        const val = params[seg.value];
-        if (val === undefined || val === null || String(val) === "") {
-          issues.push({ location: "params", field: seg.value, message: `missing required path parameter ${seg.value}` });
-          parts.push("missing");
-        } else {
-          parts.push(encodeURIComponent(String(val)));
-        }
+        parts.push(encodePathParam(seg.value, params[seg.value], issues));
       }
     }
     pathname = "/" + parts.join("/");
   } else {
     pathname = route.canonical_path || route.path;
-    pathname = pathname.replace(/\{([A-Za-z0-9_]+)\}/g, (_, key: string) => {
-      const val = params[key];
-      if (val === undefined || val === null || String(val) === "") {
-        issues.push({ location: "params", field: key, message: `missing required path parameter ${key}` });
-        return "missing";
-      }
-      return encodeURIComponent(String(val));
-    });
+    pathname = pathname.replace(/\{([A-Za-z0-9_]+)\}/g, (_, key: string) =>
+      encodePathParam(key, params[key], issues),
+    );
   }
 
   const sp = new URLSearchParams();
   if (input.query) {
-    const keys = Object.keys(input.query).sort();
+    const keys = Object.keys(input.query).sort(compareCodeUnits);
     for (const k of keys) {
       const v = input.query[k];
       if (v !== undefined) {
@@ -94,7 +98,7 @@ export function buildCanonicalTarget(
 export function validateRouteInput(route: PublicRoute, input: RouteCallInput): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
   const headerSpecs = route.headers ?? [];
-  const headersIn = normalizeHeaderLookup(input.headers ?? {});
+  const headersIn = collectHeaderIssues(input.headers ?? {}, issues);
   for (const spec of headerSpecs) {
     const raw = headersIn[spec.name.toLowerCase()];
     if (raw === undefined) {
@@ -127,14 +131,6 @@ export function validateRouteInput(route: PublicRoute, input: RouteCallInput): V
     }
   }
   return issues;
-}
-
-function normalizeHeaderLookup(headers: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(headers)) {
-    out[k.toLowerCase()] = v;
-  }
-  return out;
 }
 
 function validateObjectFields(

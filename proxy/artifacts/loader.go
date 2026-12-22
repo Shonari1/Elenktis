@@ -11,8 +11,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"sort"
-	"strings"
 
 	"elenktis/internal/version"
 	"elenktis/proxy/blueprint"
@@ -117,20 +115,6 @@ func (e *ArtifactError) Error() string {
 
 func artErr(code, msg string) error {
 	return &ArtifactError{Code: code, Message: msg}
-}
-
-var forbiddenSecretMarkers = []string{
-	"-----BEGIN PRIVATE KEY-----",
-	"-----BEGIN RSA PRIVATE KEY-----",
-	"-----BEGIN EC PRIVATE KEY-----",
-	"-----BEGIN OPENSSH PRIVATE KEY-----",
-	"AKIA",
-	"AIza",
-	"sk_live_",
-	"sk_test_",
-	"glpat-",
-	"ghp_",
-	"xoxb-",
 }
 
 type sectionEntry struct {
@@ -350,48 +334,4 @@ func LoadBytes(data []byte, cfg LoadConfig) (*VerifiedBundle, error) {
 		Registry:     reg,
 		RawBytes:     append([]byte(nil), data...),
 	}, nil
-}
-
-func checkNonOverlapping(secs []sectionEntry) error {
-	sorted := append([]sectionEntry(nil), secs...)
-	sort.Slice(sorted, func(i, j int) bool {
-		if sorted[i].offset != sorted[j].offset {
-			return sorted[i].offset < sorted[j].offset
-		}
-		return sorted[i].length < sorted[j].length
-	})
-	for i := 1; i < len(sorted); i++ {
-		if sorted[i].offset < sorted[i-1].offset+sorted[i-1].length {
-			return artErr("ELEN-ART-0007", fmt.Sprintf("overlapping section ranges (%d and %d)", sorted[i-1].kind, sorted[i].kind))
-		}
-	}
-	return nil
-}
-
-func verifyHookFuncBindings(man *blueprint.Manifest, funcs []FuncInfo) error {
-	byID := make(map[uint32]FuncInfo, len(funcs))
-	for _, f := range funcs {
-		byID[f.ID] = f
-	}
-	for _, p := range man.Proxies {
-		for _, h := range p.Hooks {
-			fn, ok := byID[h.FuncID]
-			if !ok {
-				return artErr("ELEN-ART-0011", fmt.Sprintf("proxy %q hook %q references unknown function ID %d", p.Name, h.Stage, h.FuncID))
-			}
-			if fn.Async {
-				return artErr("ELEN-ART-0011", fmt.Sprintf("proxy %q hook %q target %q cannot be async", p.Name, h.Stage, fn.Name))
-			}
-		}
-	}
-	return nil
-}
-
-func scanStringForSecrets(s, where string) error {
-	for _, m := range forbiddenSecretMarkers {
-		if strings.Contains(s, m) {
-			return artErr("ELEN-ART-0010", fmt.Sprintf("%s contains forbidden plaintext secret marker", where))
-		}
-	}
-	return nil
 }

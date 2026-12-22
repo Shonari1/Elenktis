@@ -30,6 +30,11 @@ export {
   evalPredicate,
 } from "./validator.ts";
 export {
+  canonicalJSONStringify,
+  canonicalHeaderName,
+  canonicalizeAndSortHeaders,
+} from "./canonical.ts";
+export {
   WebCryptoSessionSigner,
   registerSessionKey,
   encodeMlDsaPublicKeySpki,

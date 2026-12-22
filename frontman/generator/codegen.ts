@@ -1,4 +1,4 @@
-import { PublicManifest, PublicRoute } from "../typescript/types.ts";
+import type { PublicManifest, PublicRoute } from "../typescript/types.ts";
 import { assertPublicManifest } from "../typescript/validator.ts";
 
 export interface CodegenOptions {

@@ -78,6 +78,11 @@ func (v *Verifier) Verify(in VerifyInput) (*VerifiedResult, error) {
 	if v == nil || v.NowFunc == nil {
 		return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "signature verifier uninitialized")
 	}
+	for _, hdrName := range []string{"Signature-Input", "Signature", "X-Elenktis-Request-Id", "X-Elenktis-Nonce", "Content-Digest", "Content-Type"} {
+		if len(in.Headers.Values(hdrName)) > 1 {
+			return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, fmt.Sprintf("duplicate %s header rejected", hdrName))
+		}
+	}
 	sigInputHdr := strings.TrimSpace(in.Headers.Get("Signature-Input"))
 	sigHdr := strings.TrimSpace(in.Headers.Get("Signature"))
 	if sigInputHdr == "" || sigHdr == "" {

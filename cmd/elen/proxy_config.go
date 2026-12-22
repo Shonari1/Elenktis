@@ -70,6 +70,8 @@ type proxyRuntimeConfig struct {
 	CircuitBreakerFailures int                           `json:"circuit_breaker_failures,omitempty"`
 	CircuitBreakerCooldown string                        `json:"circuit_breaker_cooldown,omitempty"`
 	JWT                    *jwtConfigJSON                `json:"jwt,omitempty"`
+	JWKSURL                string                        `json:"jwks_url,omitempty"`
+	JWKSRefresh            string                        `json:"jwks_refresh,omitempty"`
 	PoPKeys                map[string]popKeyJSON         `json:"pop_keys,omitempty"`
 	Introspection          *remoteAdapterJSON            `json:"introspection,omitempty"`
 	ResourceLoader         *remoteAdapterJSON            `json:"resource_loader,omitempty"`
@@ -194,7 +196,11 @@ func validateEndpointURL(rawURL string, devHTTP bool, label string) error {
 }
 
 func buildAuthenticatorFromConfig(cfg *proxyRuntimeConfig, sessions *authentication.SessionStore, devHTTP, allowPriv bool) (*authentication.Authenticator, error) {
-	authCfg := authentication.Config{Sessions: sessions}
+	return buildAuthenticatorFromConfigWithJWKS(cfg, sessions, nil, devHTTP, allowPriv)
+}
+
+func buildAuthenticatorFromConfigWithJWKS(cfg *proxyRuntimeConfig, sessions *authentication.SessionStore, jwks *authentication.JWKSCache, devHTTP, allowPriv bool) (*authentication.Authenticator, error) {
+	authCfg := authentication.Config{Sessions: sessions, JWKS: jwks}
 	if cfg != nil {
 		authCfg.AllowedOrigins = cfg.AllowedOrigins
 	}

@@ -20,29 +20,36 @@ type ProxyManifest struct {
 }
 
 type ManifestBackend struct {
-	Name              string `json:"name"`
-	Module            string `json:"module"`
-	Pub               bool   `json:"pub"`
-	Origin            string `json:"origin"`
-	Scheme            string `json:"scheme"`
-	Host              string `json:"host"`
-	TLS               string `json:"tls"`
-	ConnectTimeoutNs  int64  `json:"connect_timeout_ns"`
-	RequestTimeoutNs  int64  `json:"request_timeout_ns"`
-	MaxConnections    int64  `json:"max_connections"`
-	AllowRedirects    bool   `json:"allow_redirects"`
-	InsecureAllowHTTP bool   `json:"insecure_allow_http,omitempty"`
+	Name              string          `json:"name"`
+	Module            string          `json:"module"`
+	Pub               bool            `json:"pub"`
+	Origin            string          `json:"origin"`
+	Scheme            string          `json:"scheme"`
+	Host              string          `json:"host"`
+	TLS               string          `json:"tls"`
+	ConnectTimeoutNs  int64           `json:"connect_timeout_ns"`
+	RequestTimeoutNs  int64           `json:"request_timeout_ns"`
+	MaxConnections    int64           `json:"max_connections"`
+	AllowRedirects    bool            `json:"allow_redirects"`
+	InsecureAllowHTTP bool            `json:"insecure_allow_http,omitempty"`
+	Origins           json.RawMessage `json:"origins,omitempty"`
+	LoadBalance       json.RawMessage `json:"load_balance,omitempty"`
 }
 
 type ManifestProxy struct {
-	Name       string            `json:"name"`
-	Module     string            `json:"module"`
-	Pub        bool              `json:"pub"`
-	Listen     string            `json:"listen"`
-	UseBackend string            `json:"use_backend,omitempty"`
-	Limits     ManifestLimits    `json:"limits"`
-	Hooks      []ManifestHook    `json:"hooks,omitempty"`
-	Requests   []ManifestRequest `json:"requests,omitempty"`
+	Name            string            `json:"name"`
+	Module          string            `json:"module"`
+	Pub             bool              `json:"pub"`
+	Listen          string            `json:"listen"`
+	UseBackend      string            `json:"use_backend,omitempty"`
+	Limits          ManifestLimits    `json:"limits"`
+	Hooks           []ManifestHook    `json:"hooks,omitempty"`
+	Requests        []ManifestRequest `json:"requests,omitempty"`
+	CORS            json.RawMessage   `json:"cors,omitempty"`
+	SecurityHeaders json.RawMessage   `json:"security_headers,omitempty"`
+	Threat          json.RawMessage   `json:"threat,omitempty"`
+	Cache           json.RawMessage   `json:"cache,omitempty"`
+	Mirror          json.RawMessage   `json:"mirror,omitempty"`
 }
 
 type ManifestLimits struct {
@@ -92,6 +99,18 @@ type ManifestRequest struct {
 	Body             []ManifestField    `json:"body,omitempty"`
 	ReplayProtection *ManifestReplay    `json:"replay_protection,omitempty"`
 	Authorize        *ManifestAuthorize `json:"authorize,omitempty"`
+	ResponsePolicy   json.RawMessage    `json:"response_policy,omitempty"`
+	FieldCrypto      json.RawMessage    `json:"field_crypto,omitempty"`
+	Idempotency      json.RawMessage    `json:"idempotency,omitempty"`
+	Upload           json.RawMessage    `json:"upload,omitempty"`
+	Access           json.RawMessage    `json:"access,omitempty"`
+	WebSocket        json.RawMessage    `json:"websocket,omitempty"`
+	GRPC             json.RawMessage    `json:"grpc,omitempty"`
+	Quota            json.RawMessage    `json:"quota,omitempty"`
+	Rewrite          json.RawMessage    `json:"rewrite,omitempty"`
+	Retry            json.RawMessage    `json:"retry,omitempty"`
+	Cache            json.RawMessage    `json:"cache,omitempty"`
+	Mirror           json.RawMessage    `json:"mirror,omitempty"`
 }
 
 type ManifestField struct {
@@ -206,6 +225,7 @@ func compileBackendSpec(modName string, b *ast.BackendDecl) ManifestBackend {
 			}
 		}
 	}
+	applyBackendPolicies(&mb, b.Policies)
 	return mb
 }
 
@@ -256,6 +276,7 @@ func compileProxySpec(modName string, p *ast.ProxyDecl, mp *mir.Program, res *re
 	for _, req := range p.Requests {
 		mpSpec.Requests = append(mpSpec.Requests, compileRequestSpec(req, mpSpec.UseBackend))
 	}
+	applyProxyPolicies(&mpSpec, p.Policies)
 	return mpSpec
 }
 

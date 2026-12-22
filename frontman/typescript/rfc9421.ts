@@ -1,3 +1,4 @@
+import { canonicalizeAndSortHeaders, sortHeaders } from "./canonical.ts";
 import {
   SIGNATURE_PROFILE_TAG,
   type SessionSigner,
@@ -40,17 +41,12 @@ export async function signRfc9421Request(params: SignRequestParams): Promise<Sig
   const bodyCopy = params.bodyBytes && params.bodyBytes.length > 0 ? new Uint8Array(params.bodyBytes) : undefined;
   const nonce = params.nonce ?? randomNonceBase64Url(16);
 
-  const outHeaders: Record<string, string> = {};
-  if (params.headers) {
-    for (const [k, v] of Object.entries(params.headers)) {
-      if (v !== undefined && v !== "") {
-        outHeaders[k] = v;
-      }
-    }
-  }
-  outHeaders["X-Elenktis-Request-Id"] = params.routeId;
+  const outHeaders: Record<string, string> = params.headers
+    ? canonicalizeAndSortHeaders(params.headers, true)
+    : {};
+  setHeaderCaseInsensitive(outHeaders, "X-Elenktis-Request-Id", params.routeId);
   if (nonce) {
-    outHeaders["X-Elenktis-Nonce"] = nonce;
+    setHeaderCaseInsensitive(outHeaders, "X-Elenktis-Nonce", nonce);
   }
 
   const components: string[] = [
@@ -115,13 +111,13 @@ export async function signRfc9421Request(params: SignRequestParams): Promise<Sig
   const signatureBase = lines.join("\n");
   const sigBytes = await params.signer.signMessage(new TextEncoder().encode(signatureBase));
 
-  outHeaders["Signature-Input"] = `sig1=${rawParams}`;
-  outHeaders["Signature"] = `sig1=:${toBase64Std(sigBytes)}:`;
+  setHeaderCaseInsensitive(outHeaders, "Signature-Input", `sig1=${rawParams}`);
+  setHeaderCaseInsensitive(outHeaders, "Signature", `sig1=:${toBase64Std(sigBytes)}:`);
 
   return Object.freeze({
     method,
     url: parsedUrl.toString(),
-    headers: Object.freeze(outHeaders),
+    headers: Object.freeze(sortHeaders(outHeaders)),
     bodyBytes: bodyCopy,
     signatureBase,
     nonce,

@@ -92,3 +92,32 @@ func (r *SpanRecorder) Recent(limit int) []Span {
 	}
 	return out
 }
+
+// Prepend restores previously drained spans to the front of the buffer (keeping newest up to max)
+// when an asynchronous exporter fails to deliver them.
+func (r *SpanRecorder) Prepend(spans []Span) {
+	if r == nil || len(spans) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(spans) >= r.max {
+		start := len(spans) - r.max
+		copy(r.spans, spans[start:])
+		r.head = 0
+		r.count = r.max
+		return
+	}
+	keepExisting := r.max - len(spans)
+	if keepExisting > r.count {
+		keepExisting = r.count
+	}
+	combined := make([]Span, 0, len(spans)+keepExisting)
+	combined = append(combined, spans...)
+	for i := 0; i < keepExisting; i++ {
+		combined = append(combined, r.spans[(r.head+i)%r.max])
+	}
+	copy(r.spans, combined)
+	r.head = 0
+	r.count = len(combined)
+}

@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"context"
 	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/json"
@@ -98,6 +99,7 @@ type AdminHandlerConfig struct {
 	RequireClientCert bool
 	MaxAuthFailures   int
 	FailureWindow     time.Duration
+	FailureBackend    AdminFailureBackend
 	MaxArtifact       int64
 	Inspector         func() map[string]any
 }
@@ -107,9 +109,10 @@ type authFailureLimiter struct {
 	maxFailures int
 	window      time.Duration
 	entries     map[string][]time.Time
+	backend     AdminFailureBackend
 }
 
-func newAuthFailureLimiter(maxFailures int, window time.Duration) *authFailureLimiter {
+func newAuthFailureLimiter(maxFailures int, window time.Duration, backend AdminFailureBackend) *authFailureLimiter {
 	if maxFailures <= 0 {
 		maxFailures = 10
 	}
@@ -120,12 +123,18 @@ func newAuthFailureLimiter(maxFailures int, window time.Duration) *authFailureLi
 		maxFailures: maxFailures,
 		window:      window,
 		entries:     make(map[string][]time.Time),
+		backend:     backend,
 	}
 }
 
-func (l *authFailureLimiter) isBlocked(ip string, now time.Time) bool {
+func (l *authFailureLimiter) isBlocked(ctx context.Context, ip string, now time.Time) bool {
 	if l == nil || ip == "" {
 		return false
+	}
+	if l.backend != nil {
+		if blocked, err := l.backend.IsBlocked(ctx, ip, l.maxFailures, l.window, now); err == nil {
+			return blocked
+		}
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -138,9 +147,14 @@ func (l *authFailureLimiter) isBlocked(ip string, now time.Time) bool {
 	return len(ts) >= l.maxFailures
 }
 
-func (l *authFailureLimiter) recordFailure(ip string, now time.Time) {
+func (l *authFailureLimiter) recordFailure(ctx context.Context, ip string, now time.Time) {
 	if l == nil || ip == "" {
 		return
+	}
+	if l.backend != nil {
+		if err := l.backend.RecordFailure(ctx, ip, l.window, now); err == nil {
+			return
+		}
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -180,9 +194,12 @@ func (l *authFailureLimiter) recordFailure(ip string, now time.Time) {
 	l.entries[ip] = append(ts, now)
 }
 
-func (l *authFailureLimiter) reset(ip string) {
+func (l *authFailureLimiter) reset(ctx context.Context, ip string) {
 	if l == nil || ip == "" {
 		return
+	}
+	if l.backend != nil {
+		_ = l.backend.Reset(ctx, ip)
 	}
 	l.mu.Lock()
 	delete(l.entries, ip)
@@ -218,7 +235,7 @@ func NewAdminHandler(cfg AdminHandlerConfig) http.Handler {
 	if maxArt <= 0 {
 		maxArt = 64 << 20
 	}
-	limiter := newAuthFailureLimiter(cfg.MaxAuthFailures, cfg.FailureWindow)
+	limiter := newAuthFailureLimiter(cfg.MaxAuthFailures, cfg.FailureWindow, cfg.FailureBackend)
 
 	mux.Handle("/livez", obs.LivezHandler())
 	mux.Handle("/healthz", obs.LivezHandler())
@@ -302,14 +319,15 @@ func NewAdminHandler(cfg AdminHandlerConfig) http.Handler {
 func authorizeAdmin(w http.ResponseWriter, r *http.Request, auth AdminAuthenticator, limiter *authFailureLimiter, requireCert bool, perm string) (*AdminIdentity, bool) {
 	ip := clientIPFromAddr(r.RemoteAddr)
 	now := time.Now()
-	if limiter.isBlocked(ip, now) {
+	ctx := r.Context()
+	if limiter.isBlocked(ctx, ip, now) {
 		w.Header().Set("Retry-After", "60")
 		writeAdminJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many failed admin authentication attempts"})
 		return nil, false
 	}
 	if requireCert {
 		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
-			limiter.recordFailure(ip, now)
+			limiter.recordFailure(ctx, ip, now)
 			writeAdminJSON(w, http.StatusUnauthorized, map[string]string{"error": "verified admin client certificate required"})
 			return nil, false
 		}
@@ -320,16 +338,16 @@ func authorizeAdmin(w http.ResponseWriter, r *http.Request, auth AdminAuthentica
 	}
 	id, err := auth.AuthenticateAdmin(r)
 	if err != nil || id == nil {
-		limiter.recordFailure(ip, now)
+		limiter.recordFailure(ctx, ip, now)
 		writeAdminJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return nil, false
 	}
 	if id.Role != "admin" || !id.HasPermission(perm) {
-		limiter.recordFailure(ip, now)
+		limiter.recordFailure(ctx, ip, now)
 		writeAdminJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return nil, false
 	}
-	limiter.reset(ip)
+	limiter.reset(ctx, ip)
 	return id, true
 }
 

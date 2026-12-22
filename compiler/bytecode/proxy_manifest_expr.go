@@ -120,6 +120,7 @@ func compileRequestSpec(req *ast.RequestDecl, defaultBackend string) ManifestReq
 			}
 		}
 	}
+	applyRequestPolicies(&mr, req.Policies)
 	return mr
 }
 

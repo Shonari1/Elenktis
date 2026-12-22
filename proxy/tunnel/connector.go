@@ -91,10 +91,10 @@ type tunnelSession struct {
 // EdgeHub terminates outbound-only connector dials over TLS 1.3 + X25519MLKEM768
 // so private backends never expose inbound listening ports.
 type EdgeHub struct {
-	mu        sync.RWMutex
-	allowed   map[string][]byte // connectorID -> ML-DSA-65 public key
-	sessions  map[string]*tunnelSession
-	onFrame   func(connectorID string, payload []byte)
+	mu       sync.RWMutex
+	allowed  map[string][]byte // connectorID -> ML-DSA-65 public key
+	sessions map[string]*tunnelSession
+	onFrame  func(connectorID string, payload []byte)
 }
 
 // NewEdgeHub creates an EdgeHub trusting the supplied connector ML-DSA-65 public keys.

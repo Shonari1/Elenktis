@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/mlkem"
 	"crypto/rand"
+	"crypto/sha3"
 	"crypto/sha512"
 	"crypto/subtle"
 	"fmt"
@@ -20,22 +21,14 @@ func SHA512(data []byte) []byte {
 
 // SHA3_256 computes the FIPS 202 SHA3-256 digest of data.
 func SHA3_256(data []byte) []byte {
-	sp := newSHA3_256()
-	sp.Write(data)
-	out := make([]byte, 32)
-	sp.Read(out)
-	sp.wipe()
-	return out
+	sum := sha3.Sum256(data)
+	return sum[:]
 }
 
 // SHA3_512 computes the FIPS 202 SHA3-512 digest of data.
 func SHA3_512(data []byte) []byte {
-	sp := newSHA3_512()
-	sp.Write(data)
-	out := make([]byte, 64)
-	sp.Read(out)
-	sp.wipe()
-	return out
+	sum := sha3.Sum512(data)
+	return sum[:]
 }
 
 // HMACSHA512 computes an RFC 2104 HMAC-SHA512 tag (256-bit post-quantum key strength).

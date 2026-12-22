@@ -6,14 +6,11 @@ import (
 	"net/http"
 	"time"
 
-	"elenktis/proxy/authentication"
-	"elenktis/proxy/authorization"
-	"elenktis/proxy/blueprint"
+	"elenktis/proxy/cache"
 	"elenktis/proxy/normalize"
 	"elenktis/proxy/observability"
 	"elenktis/proxy/response"
 	"elenktis/proxy/router"
-	"elenktis/proxy/signatures"
 	"elenktis/proxy/transport"
 	"elenktis/proxy/validation"
 	"elenktis/runtime/errors"
@@ -84,7 +81,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			ev.Status = http.StatusServiceUnavailable
 			ev.ErrorCode = errors.CodeServiceUnavail
 		}
-		s.recordThreatForCode(ev.ClientIP, ev.ErrorCode)
+		s.recordThreatForCode(r.Context(), ev.ClientIP, ev.ErrorCode)
 		s.spans.Record(traceCtx.TraceID, "request", start, ev.ErrorCode)
 		response.WriteError(w, err, reqID)
 	}
@@ -131,11 +128,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(tErr)
 		return
 	}
-	s.evalShadow(norm)
-
 	// 3. Canonical method+path routing against immutable snapshot.
 	match, err := router.Match(snap.Bundle.Registry, snap.Proxy.Name, norm.Method, norm.CanonicalPath)
 	if err != nil {
+		s.evalShadow(r, norm, nil)
 		reject(err)
 		return
 	}
@@ -162,6 +158,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	s.evalShadow(r, norm, id)
 
 	// 6. RFC 9421 Signature verification + atomic replay prevention.
 	if err := s.enforceSignatureAndReplay(ctx, norm, route, id); err != nil {
@@ -259,20 +256,62 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(err)
 		return
 	}
+	fwdPath, fwdQuery := norm.CanonicalPath, fwdRawQuery
 	fwdHeaders := buildForwardHeaders(route.Request, norm, validated, len(fwdBody) > 0)
+	fwdPath, fwdQuery = ApplyRewrite(route.Request.Rewrite, fwdPath, fwdQuery, fwdHeaders)
 	telemetry.InjectHeaders(fwdHeaders, traceCtx)
 
+	cacheSpec := route.Request.Cache
+	if cacheSpec == nil {
+		cacheSpec = snap.Proxy.Cache
+	}
+	cacheKey := ""
+	if cache.IsCacheableRequest(cacheSpec, norm.Method, route.Request.Authentication, r.Header) {
+		cacheKey = cache.BuildKey(route.Request.ID, fwdPath, fwdQuery, cacheSpec, r.Header)
+		if hit, ok := s.respCache.Lookup(ctx, cacheKey); ok {
+			releaseOrigin(0)
+			if cacheSpec.RespectETag && cache.MatchETag(r.Header.Get("If-None-Match"), hit.ETag) {
+				ev.Status = http.StatusNotModified
+				w.Header().Set("ETag", hit.ETag)
+				w.Header().Set("X-Elenktis-Cache", "REVALIDATED")
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			hdrs := make(http.Header)
+			if hit.ContentType != "" {
+				hdrs.Set("Content-Type", hit.ContentType)
+			}
+			if hit.ETag != "" {
+				hdrs.Set("ETag", hit.ETag)
+			}
+			for k, v := range hit.Headers {
+				hdrs.Set(k, v)
+			}
+			hdrs.Set("X-Elenktis-Cache", "HIT")
+			ev.Status = hit.StatusCode
+			bytesOut = int64(len(hit.Body))
+			response.WriteUpstream(w, &response.UpstreamResponse{StatusCode: hit.StatusCode, Headers: hdrs, Body: hit.Body}, reqID)
+			return
+		}
+	}
+
+	mirrorSpec := route.Request.Mirror
+	if mirrorSpec == nil {
+		mirrorSpec = snap.Proxy.Mirror
+	}
+	s.mirrors.Enqueue(mirrorSpec, norm.Method, fwdPath, fwdQuery, fwdHeaders)
+
 	upStart := time.Now()
-	res, err := s.pool.ForwardOrStream(ctx, dest, &transport.ForwardRequest{
+	res, err := s.pool.ForwardOrStreamWithRetry(ctx, dest, &transport.ForwardRequest{
 		Method:        norm.Method,
-		CanonicalPath: norm.CanonicalPath,
-		RawQuery:      fwdRawQuery,
+		CanonicalPath: fwdPath,
+		RawQuery:      fwdQuery,
 		Headers:       fwdHeaders,
 		Body:          fwdBody,
 		RequestID:     reqID,
 		SubjectID:     ev.SubjectID,
 		Authenticated: id != nil && id.Authenticated,
-	}, snap.Proxy.Limits.MaxResponseBytes)
+	}, snap.Proxy.Limits.MaxResponseBytes, route.Request.Retry)
 	upDur := time.Since(upStart)
 	releaseOrigin(upDur)
 	upstreamMs = upDur.Milliseconds()
@@ -294,24 +333,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		defer res.Release()
 	}
 	if res.Stream != nil {
-		response.ApplySecurityHeaders(res.Headers, snap.Proxy.SecurityHeaders)
-		if snap.Proxy.CORS != nil {
-			response.StripUpstreamCORS(res.Headers)
-		}
-		hookResp := &response.UpstreamResponse{StatusCode: res.Stream.StatusCode, Headers: res.Headers}
-		if err := s.runHookIfPresent(ctx, snap, "after_response", HookInput{
-			RequestID: reqID, Method: norm.Method, Path: norm.CanonicalPath, Headers: norm.Headers, Query: norm.QueryParams,
-			Route: route, Identity: id, Validated: validated, Response: hookResp,
-		}); err != nil {
-			_ = res.Stream.Body.Close()
-			s.finishIdempotency(ctx, idemSt, nil)
-			reject(err)
+		wBytes, st, ok := s.handleStreamingResponse(ctx, w, snap, route, norm, id, validated, res, idemSt, reqID, traceCtx.TraceID, start, reject)
+		if !ok {
 			return
 		}
-		written, _ := response.WriteStreaming(ctx, w, res.Stream.StatusCode, res.Headers, res.Stream.Body, reqID, snap.Proxy.Limits.MaxResponseBytes)
-		s.finishIdempotency(ctx, idemSt, nil)
-		bytesOut = written
-		ev.Status = res.Stream.StatusCode
+		bytesOut = wBytes
+		ev.Status = st
 		return
 	}
 
@@ -331,82 +358,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.finishIdempotency(ctx, idemSt, upResp)
+	if cacheKey != "" {
+		s.respCache.Store(ctx, cacheKey, cacheSpec, upResp.StatusCode, upResp.Headers, upResp.Body)
+	}
 	s.spans.Record(traceCtx.TraceID, "request", start, "ok")
 
 	bytesOut = int64(len(upResp.Body))
 	ev.Status = upResp.StatusCode
 	response.WriteUpstream(w, upResp, reqID)
-}
-
-func (s *Server) enforceSignatureAndReplay(ctx context.Context, norm *normalize.NormalizedRequest, route *blueprint.CompiledRoute, id *authentication.Identity) error {
-	if route.Request.Signature != "required" {
-		return nil
-	}
-	targetURI := norm.CanonicalPath
-	if norm.RawQuery != "" {
-		targetURI += "?" + norm.RawQuery
-	}
-	res, err := s.sigs.Verify(signatures.VerifyInput{
-		Method:      norm.Method,
-		Authority:   norm.Host,
-		TargetURI:   targetURI,
-		Headers:     norm.Headers,
-		Body:        norm.Body,
-		ContentType: norm.ContentType,
-		RouteID:     route.Request.ID,
-		Replay:      route.Request.ReplayProtection,
-		Identity:    id,
-	})
-	if err != nil {
-		return err
-	}
-	if route.Request.ReplayProtection != nil && route.Request.ReplayProtection.Enabled {
-		if route.Request.ReplayProtection.Store == "distributed" && s.cfg.ReplayStore == nil {
-			return errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "distributed replay protection store unconfigured")
-		}
-	}
-	if res.Nonce == "" && route.Request.ReplayProtection != nil && !route.Request.ReplayProtection.NonceRequired {
-		return nil
-	}
-	scope := route.Request.ID
-	if id != nil && id.Subject != "" {
-		scope += ":" + id.Subject
-	}
-	return s.replay.Consume(ctx, scope, res.Nonce, res.TTL)
-}
-
-func (s *Server) enforceAuthorization(ctx context.Context, norm *normalize.NormalizedRequest, route *blueprint.CompiledRoute, id *authentication.Identity, pathParams map[string]string) error {
-	if route.Request.Authorize == nil || !route.Request.Authorize.Required {
-		return nil
-	}
-	resAttrs := map[string]any{}
-	if idVal, ok := pathParams["id"]; ok {
-		resAttrs["id"] = idVal
-	}
-	if s.cfg.ResourceLoader != nil {
-		loaded, err := s.cfg.ResourceLoader.LoadResource(ctx, route, id, pathParams)
-		if err != nil {
-			return errors.New(errors.CodeForbidden, errors.StatusUnauthorized, "failed loading resource authorization context").WithCause(err)
-		}
-		for k, v := range loaded {
-			resAttrs[k] = v
-		}
-	}
-	reqAttrs := map[string]any{
-		"id":           route.Request.ID,
-		"method":       norm.Method,
-		"path":         norm.CanonicalPath,
-		"content_type": norm.ContentType,
-		"ip":           norm.ClientIP,
-	}
-	tenant := ""
-	if id != nil {
-		tenant = id.Tenant
-	}
-	return authorization.Evaluate(route.Request.Authorize, authorization.Context{
-		Subject:  id,
-		Resource: resAttrs,
-		Request:  reqAttrs,
-		Tenant:   tenant,
-	})
 }

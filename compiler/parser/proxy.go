@@ -15,17 +15,41 @@ func (p *Parser) parseBackendDecl(pub bool, startSpan source.Span) *ast.BackendD
 		p.synchronizeDecl()
 		return nil
 	}
-	if _, ok := p.expect(token.LBrace, "ELEN-PAR-0007", "expected '{' to open backend declaration"); !ok {
+	openTok, ok := p.expect(token.LBrace, "ELEN-PAR-0007", "expected '{' to open backend declaration")
+	if !ok {
 		p.synchronizeDecl()
 		return nil
 	}
-	props, closeTok := p.parsePropertyBlock()
-	return &ast.BackendDecl{
-		Pub:        pub,
-		Name:       nameTok.Lexeme,
-		Properties: props,
-		Span:       p.spanRange(startSpan, closeTok.Span),
+	if !p.enterNesting(openTok.Span) {
+		return nil
 	}
+	defer p.leaveNesting()
+	decl := &ast.BackendDecl{
+		Pub:  pub,
+		Name: nameTok.Lexeme,
+	}
+	p.skipSeparators()
+	for p.cur().Kind != token.RBrace && p.cur().Kind != token.EOF {
+		prevPos := p.pos
+		if p.peek(1).Kind == token.LBrace {
+			if blk, ok := p.parsePolicyBlock(); ok {
+				decl.Policies = append(decl.Policies, blk)
+			} else {
+				p.synchronizeStmt()
+			}
+		} else if prop, ok := p.parsePropertyAssign(); ok {
+			decl.Properties = append(decl.Properties, prop)
+		} else {
+			p.synchronizeStmt()
+		}
+		p.skipSeparators()
+		if p.pos == prevPos && p.cur().Kind != token.RBrace && p.cur().Kind != token.EOF {
+			p.advance()
+		}
+	}
+	closeTok, _ := p.expect(token.RBrace, "ELEN-PAR-0007", "expected '}' to close backend declaration")
+	decl.Span = p.spanRange(startSpan, closeTok.Span)
+	return decl
 }
 
 func (p *Parser) parseProxyDecl(pub bool, startSpan source.Span) *ast.ProxyDecl {
@@ -65,7 +89,13 @@ func (p *Parser) parseProxyDecl(pub bool, startSpan source.Span) *ast.ProxyDecl 
 				decl.Hooks = append(decl.Hooks, hk)
 			}
 		default:
-			if prop, ok := p.parsePropertyAssign(); ok {
+			if p.peek(1).Kind == token.LBrace {
+				if blk, ok := p.parsePolicyBlock(); ok {
+					decl.Policies = append(decl.Policies, blk)
+				} else {
+					p.synchronizeStmt()
+				}
+			} else if prop, ok := p.parsePropertyAssign(); ok {
 				decl.Properties = append(decl.Properties, prop)
 			} else {
 				p.synchronizeStmt()
@@ -177,7 +207,13 @@ func (p *Parser) parseRequestDecl() *ast.RequestDecl {
 				Span: p.spanRange(authStart.Span, endSpan),
 			}
 		default:
-			if prop, ok := p.parsePropertyAssign(); ok {
+			if p.peek(1).Kind == token.LBrace {
+				if blk, ok := p.parsePolicyBlock(); ok {
+					req.Policies = append(req.Policies, blk)
+				} else {
+					p.synchronizeStmt()
+				}
+			} else if prop, ok := p.parsePropertyAssign(); ok {
 				req.Properties = append(req.Properties, prop)
 			} else {
 				p.synchronizeStmt()
@@ -283,6 +319,27 @@ func (p *Parser) parsePropertyBlock() ([]ast.PropertyAssign, token.Token) {
 	}
 	closeTok, _ := p.expect(token.RBrace, "ELEN-PAR-0007", "expected '}' to close property block")
 	return props, closeTok
+}
+
+func (p *Parser) parsePolicyBlock() (ast.PolicyBlock, bool) {
+	nameTok, ok := p.expectIdentOrContextual("expected policy block name")
+	if !ok {
+		return ast.PolicyBlock{}, false
+	}
+	openTok, ok := p.expect(token.LBrace, "ELEN-PAR-0007", fmt.Sprintf("expected '{' to open %q policy block", nameTok.Lexeme))
+	if !ok {
+		return ast.PolicyBlock{}, false
+	}
+	if !p.enterNesting(openTok.Span) {
+		return ast.PolicyBlock{}, false
+	}
+	defer p.leaveNesting()
+	props, closeTok := p.parsePropertyBlock()
+	return ast.PolicyBlock{
+		Name:       nameTok.Lexeme,
+		Properties: props,
+		Span:       p.spanRange(nameTok.Span, closeTok.Span),
+	}, true
 }
 
 func (p *Parser) parsePropertyAssign() (ast.PropertyAssign, bool) {

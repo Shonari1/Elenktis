@@ -24,7 +24,7 @@ func TestRouterMatchAndNotFound(t *testing.T) {
 			Listen:     "127.0.0.1:8080",
 			UseBackend: "API",
 			Limits: blueprint.LimitsSpec{
-				MaxHeaderBytes: 4096, MaxBodyBytes: 4096, MaxResponseBytes: 4096, MaxQueryBytes: 1024,
+				MaxHeaderBytes: 16384, MaxBodyBytes: 4096, MaxResponseBytes: 4096, MaxQueryBytes: 1024,
 				MaxConcurrentRequests: 10, MaxTasksPerRequest: 4, MaxHookFuel: 1000, MaxHookMemoryBytes: 4096,
 				RequestTimeoutNs: 1_000_000_000, QueueCapacity: 10, MaxJSONDepth: 16, MaxArrayItems: 64,
 			},

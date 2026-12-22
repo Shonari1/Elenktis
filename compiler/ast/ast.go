@@ -39,6 +39,7 @@ const (
 	NodeReplayDecl
 	NodeHookDecl
 	NodePropertyAssign
+	NodePolicyBlock
 
 	// Statements.
 	NodeBlockStmt
@@ -110,6 +111,7 @@ var nodeKindNames = map[NodeKind]string{
 	NodeReplayDecl:        "ReplayDecl",
 	NodeHookDecl:          "HookDecl",
 	NodePropertyAssign:    "PropertyAssign",
+	NodePolicyBlock:       "PolicyBlock",
 	NodeBlockStmt:         "BlockStmt",
 	NodeLetStmt:           "LetStmt",
 	NodeVarStmt:           "VarStmt",
