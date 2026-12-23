@@ -22,6 +22,37 @@ const (
 	mirrorMaxReadBody = 64 << 10
 )
 
+var strippedMirrorHeaders = map[string]bool{
+	"host":                  true,
+	"content-length":        true,
+	"transfer-encoding":     true,
+	"connection":            true,
+	"upgrade":               true,
+	"te":                    true,
+	"trailer":               true,
+	"keep-alive":            true,
+	"proxy-connection":      true,
+	"proxy-authenticate":    true,
+	"proxy-authorization":   true,
+	"authorization":         true,
+	"cookie":                true,
+	"set-cookie":            true,
+	"x-api-key":             true,
+	"x-auth-token":          true,
+	"x-elenktis-session":    true,
+	"x-elenktis-nonce":      true,
+	"x-elenktis-timestamp":  true,
+	"x-elenktis-request-id": true,
+	"signature":             true,
+	"signature-input":       true,
+	"forwarded":             true,
+	"x-forwarded-for":       true,
+	"x-forwarded-host":      true,
+	"x-forwarded-proto":     true,
+	"x-forwarded-port":      true,
+	"x-real-ip":             true,
+}
+
 type mirrorJob struct {
 	target            string
 	method            string
@@ -76,8 +107,8 @@ func (mp *MirrorPool) Enqueue(spec *blueprint.MirrorPolicySpec, method, path, ra
 	hdrs := make(http.Header)
 	for k, vals := range srcHdrs {
 		lk := strings.ToLower(k)
-		// Strip credentials and hop-by-hop headers before mirroring to staging.
-		if lk == "authorization" || lk == "cookie" || lk == "host" || lk == "content-length" || lk == "connection" {
+		// Strip credentials, signatures, session tokens, forwarding, and hop-by-hop headers before mirroring.
+		if strippedMirrorHeaders[lk] {
 			continue
 		}
 		for _, v := range vals {

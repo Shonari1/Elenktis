@@ -270,7 +270,14 @@ func (s *Server) beginIdempotency(ctx context.Context, r *http.Request, norm *no
 	if hdr == "" {
 		hdr = idempotency.DefaultHeader
 	}
-	rawKey := r.Header.Get(hdr)
+	vals := r.Header.Values(hdr)
+	if len(vals) > 1 {
+		return nil, nil, errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "duplicate "+hdr+" header")
+	}
+	rawKey := ""
+	if len(vals) == 1 {
+		rawKey = vals[0]
+	}
 	if rawKey == "" {
 		return nil, nil, errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "missing required "+hdr+" header")
 	}

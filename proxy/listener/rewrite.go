@@ -9,26 +9,44 @@ import (
 )
 
 var blockedRewriteHeaders = map[string]bool{
-	"host":              true,
-	"content-length":    true,
-	"transfer-encoding": true,
-	"connection":        true,
-	"upgrade":           true,
-	"te":                true,
-	"trailer":           true,
-	"keep-alive":        true,
-	"proxy-connection":  true,
-	"proxy-auth":        true,
-	"authorization":     true,
-	"cookie":            true,
-	"set-cookie":        true,
-	"x-forwarded-for":   true,
-	"x-real-ip":         true,
+	"host":                  true,
+	"content-length":        true,
+	"transfer-encoding":     true,
+	"connection":            true,
+	"upgrade":               true,
+	"te":                    true,
+	"trailer":               true,
+	"keep-alive":            true,
+	"proxy-connection":      true,
+	"proxy-authenticate":    true,
+	"proxy-authorization":   true,
+	"authorization":         true,
+	"cookie":                true,
+	"set-cookie":            true,
+	"x-api-key":             true,
+	"x-auth-token":          true,
+	"x-elenktis-session":    true,
+	"x-elenktis-subject":    true,
+	"x-elenktis-nonce":      true,
+	"x-elenktis-timestamp":  true,
+	"x-elenktis-request-id": true,
+	"signature":             true,
+	"signature-input":       true,
+	"content-digest":        true,
+	"forwarded":             true,
+	"x-forwarded-for":       true,
+	"x-forwarded-host":      true,
+	"x-forwarded-proto":     true,
+	"x-forwarded-port":      true,
+	"x-real-ip":             true,
+	"x-device-managed":      true,
+	"x-device-os-version":   true,
+	"x-identity-groups":     true,
 }
 
 func isSafeRewriteHeader(name string) bool {
 	lk := strings.ToLower(strings.TrimSpace(name))
-	if lk == "" || strings.ContainsAny(lk, "\r\n: ") {
+	if lk == "" || strings.ContainsAny(lk, "\r\n\t\x00: ") {
 		return false
 	}
 	return !blockedRewriteHeaders[lk]
@@ -82,14 +100,14 @@ func ApplyRewrite(spec *blueprint.RewriteSpec, path, rawQuery string, hdrs http.
 				hdrs.Del(from)
 				hdrs.Del(to)
 				for _, v := range vals {
-					if !strings.ContainsAny(v, "\r\n") {
+					if !strings.ContainsAny(v, "\r\n\x00") {
 						hdrs.Add(to, v)
 					}
 				}
 			}
 		}
 		for k, v := range spec.AddHeaders {
-			if isSafeRewriteHeader(k) && !strings.ContainsAny(v, "\r\n") {
+			if isSafeRewriteHeader(k) && !strings.ContainsAny(v, "\r\n\x00") {
 				hdrs.Set(k, v)
 			}
 		}

@@ -22,3 +22,11 @@ make build       # build bin/elen
 make test-race   # run Go test suite with -race
 make fmt-check   # verify canonical gofmt formatting
 ```
+
+## Documentation
+
+- Start with [`documentationguide.md`](documentationguide.md) for the quick overview and annotated proxy example.
+- **Language:** [`docs/language/README.md`](docs/language/README.md) · [`docs/language/STDLIB.md`](docs/language/STDLIB.md) · [`docs/grammar/elenktis.ebnf`](docs/grammar/elenktis.ebnf)
+- **Proxy & Client SDK:** [`docs/proxy/README.md`](docs/proxy/README.md) · [`docs/proxy/FRONTMAN.md`](docs/proxy/FRONTMAN.md) · [`docs/proxy/CLI.md`](docs/proxy/CLI.md)
+- **Internals & Security:** [`docs/compiler/README.md`](docs/compiler/README.md) · [`docs/memory/README.md`](docs/memory/README.md) · [`docs/concurrency/README.md`](docs/concurrency/README.md) · [`docs/security/README.md`](docs/security/README.md)
+- **Operations:** [`docs/operations/DEPLOYMENT.md`](docs/operations/DEPLOYMENT.md) · [`docs/operations/RUNBOOK.md`](docs/operations/RUNBOOK.md) · [`docs/operations/SECURITY_REVIEW.md`](docs/operations/SECURITY_REVIEW.md)

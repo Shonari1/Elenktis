@@ -59,7 +59,7 @@ func New(maxEntries int, redis *redisclient.Client, nowFn func() time.Time) *Sto
 }
 
 // IsCacheableRequest reports whether a request qualifies for response caching.
-// Only unauthenticated GET requests without Authorization or Cookie headers may use the cache.
+// Only unauthenticated GET requests without credential headers may use the cache.
 func IsCacheableRequest(spec *blueprint.CachePolicySpec, method, authMode string, reqHeaders http.Header) bool {
 	if spec == nil || !spec.Enabled {
 		return false
@@ -68,8 +68,10 @@ func IsCacheableRequest(spec *blueprint.CachePolicySpec, method, authMode string
 		return false
 	}
 	if reqHeaders != nil {
-		if reqHeaders.Get("Authorization") != "" || reqHeaders.Get("Cookie") != "" {
-			return false
+		for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Elenktis-Session", "X-Api-Key", "X-Auth-Token"} {
+			if reqHeaders.Get(h) != "" {
+				return false
+			}
 		}
 		if strings.Contains(strings.ToLower(reqHeaders.Get("Cache-Control")), "no-store") {
 			return false
@@ -94,7 +96,10 @@ func BuildKey(routeID, canonicalPath, rawQuery string, spec *blueprint.CachePoli
 			b.WriteString(strings.ToLower(h))
 			b.WriteByte(':')
 			if reqHeaders != nil {
-				b.WriteString(reqHeaders.Get(h))
+				vals := reqHeaders.Values(h)
+				if len(vals) > 0 {
+					b.WriteString(strings.Join(vals, "\x00"))
+				}
 			}
 		}
 	}

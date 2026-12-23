@@ -268,6 +268,28 @@ elen proxy run dist/edge.elrp \
   --tls-cert /etc/certs/edge.crt --tls-key /etc/certs/edge.key \
   --admin-listen 127.0.0.1:9444 --admin-token "$ELEN_ADMIN_TOKEN" \
   --config /etc/elenktis/runtime.json \
+  --jwks-url https://idp.internal/.well-known/jwks.json --jwks-refresh 5m \
   --trusted-proxies 10.0.0.0/8 \
   --replay-url https://replay.internal/v1 --replay-token "$ELEN_REPLAY_TOKEN"
+
+# Scaffolding, inspection, OpenAPI, client SDK, and live policy lifecycle
+elen proxy init --template rest --out ./my-proxy
+elen proxy lint dist/edge.elrp
+elen proxy doctor dist/edge.elrp
+elen proxy diff dist/old.elrp dist/new.elrp
+elen proxy client-gen dist/edge.elrp --out src/api/client.ts --sdk-import ./frontman/index.ts
+elen proxy openapi export dist/edge.elrp --out openapi.json
+elen proxy openapi import openapi.json --out proxy.elen
+elen proxy shadow --admin https://admin.internal:9444 --token-env ELEN_ADMIN_TOKEN --artifact dist/next.elrp
+elen proxy promote --admin https://admin.internal:9444 --token-env ELEN_ADMIN_TOKEN --artifact dist/next.elrp
+elen proxy rollback --admin https://admin.internal:9444 --token-env ELEN_ADMIN_TOKEN
 ```
+
+---
+
+## 8. Complete Documentation Index
+
+- **Language & Standard Library:** [Language Reference](docs/language/README.md) · [Standard Library & VM Capabilities](docs/language/STDLIB.md) · [Grammar & EBNF](docs/grammar/README.md)
+- **Request Proxy & Frontman:** [Proxy DSL & All 17 Policy Blocks](docs/proxy/README.md) · [Frontman TypeScript SDK](docs/proxy/FRONTMAN.md) · [Full CLI Reference](docs/proxy/CLI.md)
+- **Runtime & Internals:** [Compiler Architecture](docs/compiler/README.md) · [Memory & Ownership](docs/memory/README.md) · [Structured Concurrency](docs/concurrency/README.md) · [Security Model](docs/security/README.md)
+- **Operations:** [Deployment](docs/operations/DEPLOYMENT.md) · [Runbook](docs/operations/RUNBOOK.md) · [Security Review](docs/operations/SECURITY_REVIEW.md)

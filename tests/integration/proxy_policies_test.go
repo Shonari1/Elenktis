@@ -300,6 +300,34 @@ proxy P {
 }`,
 		},
 		{
+			name: "protected proxy-authorization rewrite header",
+			src: `module bad
+backend B { origin = "https://a.example.com"; connect_timeout = 2s; request_timeout = 5s }
+proxy P {
+    listen = "127.0.0.1:8080"
+    use_backend = B
+    limits { max_header_bytes = 16KB; max_body_bytes = 1MB; max_response_bytes = 1MB; request_timeout = 5s }
+    request R {
+        id = "r1"; method = GET; path = "/"; authentication = none; signature = disabled
+        rewrite { add_headers = {"Proxy-Authorization": "Basic spoof"} }
+    }
+}`,
+		},
+		{
+			name: "strip protected rewrite header",
+			src: `module bad
+backend B { origin = "https://a.example.com"; connect_timeout = 2s; request_timeout = 5s }
+proxy P {
+    listen = "127.0.0.1:8080"
+    use_backend = B
+    limits { max_header_bytes = 16KB; max_body_bytes = 1MB; max_response_bytes = 1MB; request_timeout = 5s }
+    request R {
+        id = "r1"; method = GET; path = "/"; authentication = none; signature = disabled
+        rewrite { strip_headers = ["Signature"] }
+    }
+}`,
+		},
+		{
 			name: "invalid retry max_attempts",
 			src: `module bad
 backend B { origin = "https://a.example.com"; connect_timeout = 2s; request_timeout = 5s }

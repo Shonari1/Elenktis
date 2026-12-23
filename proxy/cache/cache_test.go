@@ -20,12 +20,20 @@ func TestCacheRulesETagAndEviction(t *testing.T) {
 	if IsCacheableRequest(spec, http.MethodGet, "session", nil) {
 		t.Fatal("authenticated route must not be cacheable")
 	}
-	authHdr := http.Header{"Authorization": {"Bearer abc"}}
-	if IsCacheableRequest(spec, http.MethodGet, "none", authHdr) {
-		t.Fatal("request with Authorization header must not be cacheable")
+	for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Elenktis-Session", "X-Api-Key", "X-Auth-Token"} {
+		hdr := http.Header{h: {"secret"}}
+		if IsCacheableRequest(spec, http.MethodGet, "none", hdr) {
+			t.Fatalf("request with %s header must not be cacheable", h)
+		}
 	}
 	if !IsCacheableRequest(spec, http.MethodGet, "none", nil) {
 		t.Fatal("unauthenticated GET should be cacheable")
+	}
+	varySpec := &blueprint.CachePolicySpec{Enabled: true, VaryHeaders: []string{"Accept-Language"}}
+	vk1 := BuildKey("r1", "/items", "", varySpec, http.Header{"Accept-Language": {"en", "fr"}})
+	vk2 := BuildKey("r1", "/items", "", varySpec, http.Header{"Accept-Language": {"en"}})
+	if vk1 == vk2 {
+		t.Fatal("multi-value Vary headers must produce distinct cache keys")
 	}
 
 	ctx := context.Background()

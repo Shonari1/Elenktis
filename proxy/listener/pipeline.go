@@ -273,6 +273,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			if cacheSpec.RespectETag && cache.MatchETag(r.Header.Get("If-None-Match"), hit.ETag) {
 				ev.Status = http.StatusNotModified
 				w.Header().Set("ETag", hit.ETag)
+				w.Header().Set("X-Content-Type-Options", "nosniff")
 				w.Header().Set("X-Elenktis-Cache", "REVALIDATED")
 				w.WriteHeader(http.StatusNotModified)
 				return
@@ -287,6 +288,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			for k, v := range hit.Headers {
 				hdrs.Set(k, v)
 			}
+			hdrs.Set("X-Content-Type-Options", "nosniff")
 			hdrs.Set("X-Elenktis-Cache", "HIT")
 			ev.Status = hit.StatusCode
 			bytesOut = int64(len(hit.Body))

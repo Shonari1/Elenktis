@@ -158,9 +158,16 @@ var mirrorPolicySchema = policySchema{
 var unsafeRewriteHeaders = map[string]bool{
 	"host": true, "content-length": true, "transfer-encoding": true,
 	"connection": true, "upgrade": true, "te": true, "trailer": true,
-	"keep-alive": true, "proxy-connection": true, "proxy-auth": true,
+	"keep-alive": true, "proxy-connection": true,
+	"proxy-authenticate": true, "proxy-authorization": true,
 	"authorization": true, "cookie": true, "set-cookie": true,
-	"x-forwarded-for": true, "x-real-ip": true,
+	"x-api-key": true, "x-auth-token": true,
+	"x-elenktis-session": true, "x-elenktis-subject": true,
+	"x-elenktis-nonce": true, "x-elenktis-timestamp": true, "x-elenktis-request-id": true,
+	"signature": true, "signature-input": true, "content-digest": true,
+	"forwarded": true, "x-forwarded-for": true, "x-forwarded-host": true,
+	"x-forwarded-proto": true, "x-forwarded-port": true, "x-real-ip": true,
+	"x-device-managed": true, "x-device-os-version": true, "x-identity-groups": true,
 }
 
 func (v *validator) validatePolicyBlocks(scope string, blocks []ast.PolicyBlock, schemas map[string]policySchema, repeatable map[string]bool) {

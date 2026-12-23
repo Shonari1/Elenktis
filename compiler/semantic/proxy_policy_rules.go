@@ -99,13 +99,29 @@ func (v *validator) checkRewriteInvariant(scope string, blk ast.PolicyBlock) {
 				v.err("ELEN-PRX-0008", fmt.Sprintf("%s.rewrite.strip_prefix must start with '/'", scope), p.Span)
 			}
 		}
+		if p.Name == "strip_headers" {
+			if arr, ok := p.Value.(*ast.ArrayLiteralExpr); ok {
+				for _, el := range arr.Elements {
+					name, _ := extractStringLit(el)
+					if unsafeRewriteHeaders[strings.ToLower(strings.TrimSpace(name))] {
+						v.err("ELEN-PRX-0012", fmt.Sprintf("%s.rewrite.strip_headers cannot remove protected header %q", scope, name), el.NodeSpan())
+					}
+				}
+			}
+		}
 		if p.Name == "add_headers" || p.Name == "rename_headers" {
 			if m, ok := p.Value.(*ast.MapLiteralExpr); ok {
 				for _, entry := range m.Entries {
 					k, _ := extractStringLit(entry.Key)
 					val, _ := extractStringLit(entry.Value)
+					if strings.ContainsAny(k, "\r\n\t\x00: ") {
+						v.err("ELEN-PRX-0012", fmt.Sprintf("%s.rewrite.%s contains invalid header name %q", scope, p.Name, k), entry.Key.NodeSpan())
+					}
 					if unsafeRewriteHeaders[strings.ToLower(strings.TrimSpace(k))] {
 						v.err("ELEN-PRX-0012", fmt.Sprintf("%s.rewrite.%s cannot modify protected header %q", scope, p.Name, k), entry.Key.NodeSpan())
+					}
+					if strings.ContainsAny(val, "\r\n\x00") {
+						v.err("ELEN-PRX-0012", fmt.Sprintf("%s.rewrite.%s value for %q contains control characters", scope, p.Name, k), entry.Value.NodeSpan())
 					}
 					if p.Name == "rename_headers" && unsafeRewriteHeaders[strings.ToLower(strings.TrimSpace(val))] {
 						v.err("ELEN-PRX-0012", fmt.Sprintf("%s.rewrite.rename_headers cannot target protected header %q", scope, val), entry.Value.NodeSpan())
