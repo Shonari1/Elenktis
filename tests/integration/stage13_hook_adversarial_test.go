@@ -87,14 +87,15 @@ pub proxy Edge {
 }
 `
 	rawCap := compileProxySourceToELRP(t, "bad_cap", capSrc)
-	capBundle, err := artifacts.LoadBytes(rawCap, artifacts.DefaultLoadConfig())
+	capBundle, err := artifacts.LoadBytes(rawCap, artifacts.DevLoadConfig())
 	if err != nil {
 		t.Fatalf("LoadBytes failed: %v", err)
 	}
 	if _, err := listener.NewServer(listener.Config{
-		Bundle:              capBundle,
-		DevHTTP:             true,
-		AllowPrivateBackend: true,
+		Bundle:                 capBundle,
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
 	}); err == nil {
 		t.Fatalf("expected NewServer to reject hook requiring denied capability system.env.get")
 	}
@@ -146,14 +147,15 @@ pub proxy Edge {
 `, name, be.URL, hookBody, fuelLimit)
 
 		raw := compileProxySourceToELRP(t, "adv_"+name, src)
-		bundle, err := artifacts.LoadBytes(raw, artifacts.DefaultLoadConfig())
+		bundle, err := artifacts.LoadBytes(raw, artifacts.DevLoadConfig())
 		if err != nil {
 			t.Fatalf("%s: LoadBytes failed: %v", name, err)
 		}
 		srv, err := listener.NewServer(listener.Config{
-			Bundle:              bundle,
-			DevHTTP:             true,
-			AllowPrivateBackend: true,
+			Bundle:                 bundle,
+			DevHTTP:                true,
+			AllowUnsignedArtifacts: true,
+			AllowPrivateBackend:    true,
 		})
 		if err != nil {
 			t.Fatalf("%s: NewServer failed: %v", name, err)

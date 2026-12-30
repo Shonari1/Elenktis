@@ -21,9 +21,13 @@ import (
 	elcrypto "elenktis/stdlib/crypto"
 )
 
-func loadProxyBundle(target string, stderr io.Writer, jsonMode bool, cmdName string) (*artifacts.VerifiedBundle, int) {
+func loadProxyBundle(target string, allowUnsigned bool, stderr io.Writer, jsonMode bool, cmdName string) (*artifacts.VerifiedBundle, int) {
+	loadCfg := artifacts.DefaultLoadConfig()
+	if allowUnsigned {
+		loadCfg = artifacts.DevLoadConfig()
+	}
 	if strings.HasSuffix(target, ".elrp") {
-		bundle, err := artifacts.LoadFile(target, artifacts.DefaultLoadConfig())
+		bundle, err := artifacts.LoadFile(target, loadCfg)
 		if err != nil {
 			return nil, emitCLIError(stderr, jsonMode, cmdName, "ELEN-ART-0002", err.Error())
 		}
@@ -41,7 +45,7 @@ func loadProxyBundle(target string, stderr io.Writer, jsonMode bool, cmdName str
 	if dec.Header.Kind != artifact.KindELRP {
 		return nil, emitCLIError(stderr, jsonMode, cmdName, "ELEN-PRX-0005", "target contains no proxy or backend declarations (.elrp required)")
 	}
-	bundle, err := artifacts.LoadBytes(raw, artifacts.DefaultLoadConfig())
+	bundle, err := artifacts.LoadBytes(raw, loadCfg)
 	if err != nil {
 		return nil, emitCLIError(stderr, jsonMode, cmdName, "ELEN-PRX-0014", err.Error())
 	}
@@ -63,7 +67,7 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	jwksURL, jwksRefreshStr := os.Getenv("ELEN_JWKS_URL"), ""
 	subjectSalt := os.Getenv("ELEN_SUBJECT_SALT")
 	var trustedProxyFlags []string
-	devHTTP, allowPriv, rateLimitFailOpen := false, false, false
+	devHTTP, allowPriv, rateLimitFailOpen, allowUnsigned, allowInsecurePublicHTTP := false, false, false, false, false
 
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -82,6 +86,10 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 		switch {
 		case a == "--dev" || a == "--dev-http":
 			devHTTP = true
+		case a == "--allow-unsigned":
+			allowUnsigned = true
+		case a == "--allow-insecure-public-http":
+			allowInsecurePublicHTTP = true
 		case a == "--allow-private-backends":
 			allowPriv = true
 		case a == "--ratelimit-fail-open":
@@ -212,11 +220,14 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	if tlsCfg == nil && !devHTTP {
 		return emitUsageError(stderr, jsonMode, "proxy run", "HTTPS TLS certificate (--tls-cert and --tls-key) required unless --dev-http is set")
 	}
+	if tlsCfg == nil && devHTTP && listenAddr != "" && !isLoopbackListenAddr(listenAddr) && !allowInsecurePublicHTTP {
+		return emitUsageError(stderr, jsonMode, "proxy run", "--dev-http without TLS is restricted to loopback addresses unless --allow-insecure-public-http is set")
+	}
 	adminTLSCfg, err := buildTLSServerConfigWithClientCA(adminCert, adminKey, adminClientCA, "admin")
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0030", err.Error())
 	}
-	if adminAddr != "" && adminTLSCfg == nil && !devHTTP && !isLoopbackListenAddr(adminAddr) {
+	if adminAddr != "" && adminTLSCfg == nil && !isLoopbackListenAddr(adminAddr) {
 		return emitUsageError(stderr, jsonMode, "proxy run", "--admin-tls-cert and --admin-tls-key required for non-loopback --admin-listen")
 	}
 	if otlpEndpoint != "" {
@@ -225,7 +236,18 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 		}
 	}
 
-	bundle, code := loadProxyBundle(target, stderr, jsonMode, "proxy run")
+	var pubKey []byte
+	if strings.TrimSpace(publisherKeyB64) != "" {
+		pubKey, err = base64.StdEncoding.DecodeString(strings.TrimSpace(publisherKeyB64))
+		if err != nil || len(pubKey) != elcrypto.MLDSA65PublicKeySize {
+			return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", "invalid ML-DSA-65 publisher public key")
+		}
+	}
+	if len(pubKey) == 0 && !allowUnsigned {
+		return emitUsageError(stderr, jsonMode, "proxy run", "--publisher-key (or publisher_public_key_b64 in --config) required unless --allow-unsigned is explicitly set")
+	}
+
+	bundle, code := loadProxyBundle(target, allowUnsigned, stderr, jsonMode, "proxy run")
 	if code != ExitOK {
 		return code
 	}
@@ -247,14 +269,6 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 		return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", err.Error())
 	}
 	defer backends.Close()
-
-	var pubKey []byte
-	if strings.TrimSpace(publisherKeyB64) != "" {
-		pubKey, err = base64.StdEncoding.DecodeString(strings.TrimSpace(publisherKeyB64))
-		if err != nil || len(pubKey) != elcrypto.MLDSA65PublicKeySize {
-			return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", "invalid ML-DSA-65 publisher public key")
-		}
-	}
 
 	var jwksCache *authentication.JWKSCache
 	if strings.TrimSpace(jwksURL) != "" {
@@ -286,12 +300,12 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 
 	var drainDur, cbCooldown time.Duration
 	if rtCfg.DrainTimeout != "" {
-		if drainDur, err = time.ParseDuration(rtCfg.DrainTimeout); err != nil {
+		if drainDur, err = time.ParseDuration(rtCfg.DrainTimeout); err != nil || drainDur < 0 {
 			return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", "invalid drain_timeout")
 		}
 	}
 	if rtCfg.CircuitBreakerCooldown != "" {
-		if cbCooldown, err = time.ParseDuration(rtCfg.CircuitBreakerCooldown); err != nil {
+		if cbCooldown, err = time.ParseDuration(rtCfg.CircuitBreakerCooldown); err != nil || cbCooldown < 0 {
 			return emitCLIError(stderr, jsonMode, "proxy run", "ELEN-CLI-0031", "invalid circuit_breaker_cooldown")
 		}
 	}
@@ -313,18 +327,20 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	adminAuth := buildAdminAuthFromConfig(rtCfg, adminToken)
 
 	srv, err := listener.NewServer(listener.Config{
-		Bundle:              bundle,
-		ProxyName:           proxyName,
-		ListenAddr:          listenAddr,
-		DevHTTP:             devHTTP,
-		TLSConfig:           tlsCfg,
-		AllowPrivateBackend: allowPriv,
-		PublisherPubKey:     pubKey,
-		Authenticator:       auth,
-		SignatureVerifier:   sigVer,
-		ReplayStore:         backends.ReplayStore,
-		RateLimiter:         backends.RateLimiter,
-		ResourceLoader:      resLoader,
+		Bundle:                  bundle,
+		ProxyName:               proxyName,
+		ListenAddr:              listenAddr,
+		DevHTTP:                 devHTTP,
+		AllowInsecurePublicHTTP: allowInsecurePublicHTTP,
+		TLSConfig:               tlsCfg,
+		AllowPrivateBackend:     allowPriv,
+		PublisherPubKey:         pubKey,
+		AllowUnsignedArtifacts:  allowUnsigned,
+		Authenticator:           auth,
+		SignatureVerifier:       sigVer,
+		ReplayStore:             backends.ReplayStore,
+		RateLimiter:             backends.RateLimiter,
+		ResourceLoader:          resLoader,
 		TransportPool: transport.NewPool(transport.PoolConfig{
 			AllowPrivateInTests:    allowPriv,
 			CircuitBreakerFailures: rtCfg.CircuitBreakerFailures,
@@ -348,14 +364,14 @@ func cmdProxyRun(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	if jsonMode {
 		_ = writeJSON(stdout, map[string]any{
 			"command":      "proxy run",
-			"status":       "listening",
+			"status":       "starting",
 			"listen":       srv.Addr(),
 			"admin_listen": srv.AdminAddr(),
 			"dev_http":     devHTTP,
 			"module":       bundle.ModuleName,
 		}, ExitOK)
 	} else {
-		fmt.Fprintf(stdout, "elenktis proxy listening on %s (dev_http=%v)\n", srv.Addr(), devHTTP)
+		fmt.Fprintf(stdout, "elenktis proxy starting on %s (dev_http=%v)\n", srv.Addr(), devHTTP)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

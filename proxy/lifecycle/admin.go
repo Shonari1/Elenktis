@@ -49,7 +49,11 @@ func (c TokenAdminConfig) AuthenticateAdmin(r *http.Request) (*AdminIdentity, er
 	if r == nil || len(c.Principals) == 0 {
 		return nil, errors.New(errors.CodeAuthFailed, http.StatusUnauthorized, "admin authentication not configured")
 	}
-	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	authVals := r.Header.Values("Authorization")
+	if len(authVals) != 1 {
+		return nil, errors.New(errors.CodeAuthFailed, http.StatusUnauthorized, "admin bearer token required")
+	}
+	authz := strings.TrimSpace(authVals[0])
 	if !strings.HasPrefix(strings.ToLower(authz), "bearer ") {
 		return nil, errors.New(errors.CodeAuthFailed, http.StatusUnauthorized, "admin bearer token required")
 	}
@@ -58,12 +62,18 @@ func (c TokenAdminConfig) AuthenticateAdmin(r *http.Request) (*AdminIdentity, er
 		return nil, errors.New(errors.CodeAuthFailed, http.StatusUnauthorized, "empty admin bearer token")
 	}
 	gotHash := sha512.Sum512([]byte(rawTok))
+	var matched AdminIdentity
+	found := false
 	for tok, id := range c.Principals {
 		expHash := sha512.Sum512([]byte(tok))
 		if subtle.ConstantTimeCompare(gotHash[:], expHash[:]) == 1 {
-			cp := id
-			return &cp, nil
+			matched = id
+			found = true
 		}
+	}
+	if found {
+		cp := matched
+		return &cp, nil
 	}
 	return nil, errors.New(errors.CodeAuthFailed, http.StatusUnauthorized, "invalid admin credentials")
 }
@@ -270,6 +280,10 @@ func NewAdminHandler(cfg AdminHandlerConfig) http.Handler {
 		}
 		id, ok := authorizeAdmin(w, r, cfg.Authenticator, limiter, cfg.RequireClientCert, "policy:activate")
 		if !ok {
+			return
+		}
+		if r.ContentLength > maxArt {
+			writeAdminJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "candidate .elrp payload exceeds limit"})
 			return
 		}
 		raw, err := io.ReadAll(io.LimitReader(r.Body, maxArt+1))

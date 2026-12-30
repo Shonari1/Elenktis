@@ -67,7 +67,7 @@ func defaultKeyResolver(keyID string, id *authentication.Identity) (*authenticat
 	if len(km.MLDSA65Pub) == 0 && len(km.MLDSA87Pub) == 0 && len(km.HMACSecret) == 0 {
 		return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "no post-quantum session signing key bound to identity")
 	}
-	if km.KeyID != "" && km.KeyID != keyID {
+	if km.KeyID == "" || km.KeyID != keyID {
 		return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "signature keyid mismatch")
 	}
 	return &km, nil

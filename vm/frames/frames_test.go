@@ -30,6 +30,7 @@ func TestCallStackAndOperandLimits(t *testing.T) {
 		ID:         0,
 		Module:     "mod",
 		Name:       "alpha",
+		ParamTypes: []bytecode.TypeTag{bytecode.TypeInt},
 		LocalTypes: []bytecode.TypeTag{bytecode.TypeInt, bytecode.TypeString},
 	}
 	fr, err := cs.PushFrame(fn, []memory.Value{memory.IntVal(7)})
@@ -56,10 +57,21 @@ func TestCallStackAndOperandLimits(t *testing.T) {
 		t.Fatalf("expected PopN underflow")
 	}
 
-	if _, err := cs.PushFrame(fn, nil); err != nil {
+	// Missing, excessive, and wrongly typed arguments must all trap in PushFrame.
+	if _, err := cs.PushFrame(fn, nil); err == nil {
+		t.Fatalf("expected arity error for missing argument")
+	}
+	if _, err := cs.PushFrame(fn, []memory.Value{memory.IntVal(1), memory.IntVal(2)}); err == nil {
+		t.Fatalf("expected arity error for excessive arguments")
+	}
+	if _, err := cs.PushFrame(fn, []memory.Value{memory.StringVal("bad")}); err == nil {
+		t.Fatalf("expected type mismatch error for wrong argument type")
+	}
+
+	if _, err := cs.PushFrame(fn, []memory.Value{memory.IntVal(9)}); err != nil {
 		t.Fatalf("PushFrame depth 2: %v", err)
 	}
-	if _, err := cs.PushFrame(fn, nil); err == nil {
+	if _, err := cs.PushFrame(fn, []memory.Value{memory.IntVal(10)}); err == nil {
 		t.Fatalf("expected call depth overflow at depth 3 > 2")
 	}
 	trace := cs.Trace(5)

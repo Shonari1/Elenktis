@@ -3,11 +3,16 @@ package replay
 import (
 	"context"
 	"hash/fnv"
+	"strconv"
 	"sync"
 	"time"
 
 	"elenktis/runtime/errors"
 )
+
+func replayKey(scope, nonce string) string {
+	return strconv.Itoa(len(scope)) + ":" + scope + "|" + strconv.Itoa(len(nonce)) + ":" + nonce
+}
 
 const replayShards = 64
 
@@ -55,7 +60,7 @@ func (s *MemoryStore) Consume(ctx context.Context, scope, nonce string, ttl time
 	if nonce == "" {
 		return errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "missing required replay nonce")
 	}
-	existed, err := s.PutIfAbsent(ctx, scope+"\x00"+nonce, ttl)
+	existed, err := s.PutIfAbsent(ctx, replayKey(scope, nonce), ttl)
 	if err != nil {
 		return err
 	}
@@ -114,7 +119,7 @@ func (d *DistributedStore) Consume(ctx context.Context, scope, nonce string, ttl
 	if d == nil || d.Backend == nil {
 		return errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "distributed replay store unavailable")
 	}
-	existed, err := d.Backend.PutIfAbsent(ctx, scope+":"+nonce, ttl)
+	existed, err := d.Backend.PutIfAbsent(ctx, replayKey(scope, nonce), ttl)
 	if err != nil {
 		return errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "distributed replay store outage").WithCause(err)
 	}

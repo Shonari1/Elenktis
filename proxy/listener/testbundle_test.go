@@ -206,7 +206,7 @@ func buildTestBundle(t *testing.T, backendURL, tlsMode, authMode string) *artifa
 	raw = append(raw, digest[:]...)
 	raw = binary.BigEndian.AppendUint32(raw, 0)
 
-	bundle, err := artifacts.LoadBytes(raw, artifacts.DefaultLoadConfig())
+	bundle, err := artifacts.LoadBytes(raw, artifacts.DevLoadConfig())
 	if err != nil {
 		t.Fatal(err)
 	}

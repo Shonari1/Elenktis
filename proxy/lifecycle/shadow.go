@@ -30,6 +30,10 @@ func (m *Manager) SetShadow(ctx context.Context, raw []byte, actor string) (*Sna
 	defer m.mu.Unlock()
 
 	cur := m.active.Load()
+	if err := ValidateManagerConfig(m.cfg); err != nil {
+		m.recordEventLocked("shadow", actor, "", 0, "", false, err.Error())
+		return nil, err
+	}
 	bundle, err := artifacts.LoadBytes(raw, m.cfg.LoadConfig)
 	if err != nil {
 		m.recordEventLocked("shadow", actor, "", 0, "", false, err.Error())

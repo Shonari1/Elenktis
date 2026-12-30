@@ -97,11 +97,29 @@ func (b *FileKVBackend) PutIfAbsent(ctx context.Context, key string, ttl time.Du
 
 	dbPath := filepath.Join(b.dir, "replay.db")
 	entries := make(map[string]int64)
-	if raw, err := os.ReadFile(dbPath); err == nil && len(raw) > 0 {
-		if uErr := json.Unmarshal(raw, &entries); uErr != nil {
-			return false, fmt.Errorf("corrupt shared replay database: %w", uErr)
+	if f, err := os.Open(dbPath); err == nil {
+		const maxReplayDBBytes = 64 << 20
+		if fi, sErr := f.Stat(); sErr != nil {
+			_ = f.Close()
+			return false, sErr
+		} else if fi.Size() > maxReplayDBBytes {
+			_ = f.Close()
+			return false, fmt.Errorf("shared replay database exceeds %d bytes", maxReplayDBBytes)
 		}
-	} else if err != nil && !os.IsNotExist(err) {
+		raw, rErr := io.ReadAll(io.LimitReader(f, maxReplayDBBytes+1))
+		_ = f.Close()
+		if rErr != nil {
+			return false, rErr
+		}
+		if len(raw) > maxReplayDBBytes {
+			return false, fmt.Errorf("shared replay database exceeds %d bytes", maxReplayDBBytes)
+		}
+		if len(raw) > 0 {
+			if uErr := json.Unmarshal(raw, &entries); uErr != nil {
+				return false, fmt.Errorf("corrupt shared replay database: %w", uErr)
+			}
+		}
+	} else if !os.IsNotExist(err) {
 		return false, err
 	}
 
@@ -213,7 +231,10 @@ func (h *HTTPBackend) PutIfAbsent(ctx context.Context, key string, ttl time.Dura
 		return false, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return false, fmt.Errorf("read remote replay response: %w", err)
+	}
 	if resp.StatusCode == http.StatusConflict {
 		return true, nil
 	}
@@ -244,6 +265,7 @@ func (h *HTTPBackend) Ping(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("remote replay service unhealthy (%d)", resp.StatusCode)
@@ -251,18 +273,24 @@ func (h *HTTPBackend) Ping(ctx context.Context) error {
 	return nil
 }
 
+const (
+	minReplayTTLSeconds = int64(1)
+	maxReplayTTLSeconds = int64(7 * 24 * 3600)
+)
+
 // NewSharedHTTPHandler serves DistributedBackend operations over /consume and /healthz
 // with optional required bearer token authentication.
 func NewSharedHTTPHandler(backend DistributedBackend, authToken string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		if p, ok := backend.(interface{ Ping(context.Context) error }); ok {
 			if err := p.Ping(r.Context()); err != nil {
-				http.Error(w, `{"status":"unavailable"}`, http.StatusServiceUnavailable)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"status":"unavailable"}`))
 				return
 			}
 		}
-		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 	mux.HandleFunc("/consume", func(w http.ResponseWriter, r *http.Request) {
@@ -275,12 +303,24 @@ func NewSharedHTTPHandler(backend DistributedBackend, authToken string) http.Han
 		}
 		var req consumeRequest
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || req.Key == "" {
-			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"bad request"}`))
 			return
 		}
-		existed, err := backend.PutIfAbsent(r.Context(), req.Key, time.Duration(req.TTLSeconds)*time.Second)
+		ttlSec := req.TTLSeconds
+		if ttlSec <= 0 {
+			ttlSec = 60
+		} else if ttlSec < minReplayTTLSeconds {
+			ttlSec = minReplayTTLSeconds
+		} else if ttlSec > maxReplayTTLSeconds {
+			ttlSec = maxReplayTTLSeconds
+		}
+		existed, err := backend.PutIfAbsent(r.Context(), req.Key, time.Duration(ttlSec)*time.Second)
 		if err != nil {
-			http.Error(w, `{"error":"unavailable"}`, http.StatusServiceUnavailable)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"unavailable"}`))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

@@ -144,8 +144,13 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 5. Authentication enforcement.
-	id, err := s.auth.Authenticate(ctx, route.Request.Authentication, r)
+	// 5. Authentication enforcement using normalized request headers and canonical path.
+	authReq := r.Clone(ctx)
+	authReq.Method = norm.Method
+	authReq.Host = norm.Host
+	authReq.Header = norm.Headers.Clone()
+	authReq.URL.Path = norm.CanonicalPath
+	id, err := s.auth.Authenticate(ctx, route.Request.Authentication, authReq)
 	if err != nil {
 		reject(err)
 		return
@@ -197,16 +202,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Optional hook stage: before_forward.
-	if err := s.runHookIfPresent(ctx, snap, "before_forward", HookInput{
-		RequestID: reqID, Method: norm.Method, Path: norm.CanonicalPath, Headers: norm.Headers, Query: norm.QueryParams,
-		Route: route, Identity: id, Validated: validated,
-	}); err != nil {
-		reject(err)
-		return
-	}
-
-	// 8b. Route quotas, access gateway, upload inspection, gRPC guard, and WS upgrade.
+	// 8b. Route quotas, access gateway, upload inspection, and gRPC guard.
 	grpcTO, err := s.enforceRouteExtensions(ctx, r, norm, route, id)
 	if err != nil {
 		reject(err)
@@ -216,6 +212,15 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		var gCancel context.CancelFunc
 		ctx, gCancel = context.WithTimeout(ctx, grpcTO)
 		defer gCancel()
+	}
+
+	// Optional hook stage: before_forward.
+	if err := s.runHookIfPresent(ctx, snap, "before_forward", HookInput{
+		RequestID: reqID, Method: norm.Method, Path: norm.CanonicalPath, Headers: norm.Headers, Query: norm.QueryParams,
+		Route: route, Identity: id, Validated: validated,
+	}); err != nil {
+		reject(err)
+		return
 	}
 	fwdRawQuery := buildForwardQuery(route.Request, norm)
 	if wsHandled, wsStatus, wsErrCode := s.tryWebSocketProxy(ctx, w, r, snap, route, norm, fwdRawQuery, reqID); wsHandled {
@@ -266,11 +271,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		cacheSpec = snap.Proxy.Cache
 	}
 	cacheKey := ""
-	if cache.IsCacheableRequest(cacheSpec, norm.Method, route.Request.Authentication, r.Header) {
-		cacheKey = cache.BuildKey(route.Request.ID, fwdPath, fwdQuery, cacheSpec, r.Header)
+	if cache.IsCacheableRequest(cacheSpec, norm.Method, route.Request.Authentication, norm.Headers) {
+		cacheKey = cache.BuildKeyWithHost(route.Request.ID, norm.Host, fwdPath, fwdQuery, cacheSpec, norm.Headers)
 		if hit, ok := s.respCache.Lookup(ctx, cacheKey); ok {
 			releaseOrigin(0)
-			if cacheSpec.RespectETag && cache.MatchETag(r.Header.Get("If-None-Match"), hit.ETag) {
+			if cacheSpec.RespectETag && cache.MatchETag(norm.Headers.Get("If-None-Match"), hit.ETag) {
 				ev.Status = http.StatusNotModified
 				w.Header().Set("ETag", hit.ETag)
 				w.Header().Set("X-Content-Type-Options", "nosniff")

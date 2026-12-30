@@ -56,12 +56,18 @@ func ExtractPostureWithTrust(r *http.Request, trustHeaders bool, role string, cl
 		return p
 	}
 	if trustHeaders {
-		p.ManagedDevice = strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Device-Managed")), "true")
-		p.OSVersion = strings.TrimSpace(r.Header.Get("X-Device-OS-Version"))
-		if rawGroups := strings.TrimSpace(r.Header.Get("X-Identity-Groups")); rawGroups != "" {
-			for _, g := range strings.Split(rawGroups, ",") {
-				if t := strings.TrimSpace(g); t != "" {
-					p.Groups = append(p.Groups, t)
+		if vals := r.Header.Values("X-Device-Managed"); len(vals) == 1 {
+			p.ManagedDevice = strings.EqualFold(strings.TrimSpace(vals[0]), "true")
+		}
+		if vals := r.Header.Values("X-Device-OS-Version"); len(vals) == 1 {
+			p.OSVersion = strings.TrimSpace(vals[0])
+		}
+		if vals := r.Header.Values("X-Identity-Groups"); len(vals) == 1 {
+			if rawGroups := strings.TrimSpace(vals[0]); rawGroups != "" {
+				for _, g := range strings.Split(rawGroups, ",") {
+					if t := strings.TrimSpace(g); t != "" {
+						p.Groups = append(p.Groups, t)
+					}
 				}
 			}
 		}

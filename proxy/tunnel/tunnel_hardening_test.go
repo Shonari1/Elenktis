@@ -54,6 +54,16 @@ func TestFrameRoundTripAndDisconnectCleanup(t *testing.T) {
 	if _, err := h2.Write(hello); err != nil {
 		t.Fatalf("write hello: %v", err)
 	}
+	_ = h2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	ackBuf := make([]byte, 4096)
+	ackN, err := h2.Read(ackBuf)
+	var ack RegistrationAck
+	if err != nil {
+		t.Fatalf("read ack failed: err=%v", err)
+	}
+	if err := json.Unmarshal(ackBuf[:ackN], &ack); err != nil || !ack.Accepted {
+		t.Fatalf("decode ack failed: ack=%+v err=%v", ack, err)
+	}
 	<-done
 	if snaps := hub.Snapshot(); len(snaps) != 1 {
 		t.Fatalf("expected connector registered, got %+v", snaps)

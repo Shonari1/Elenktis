@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"elenktis/runtime/errors"
 )
@@ -37,13 +39,15 @@ type WSMessage struct {
 
 // WSConn implements a bounded RFC 6455 client/server WebSocket connection.
 type WSConn struct {
-	mu       sync.Mutex
-	writeMu  sync.Mutex
-	conn     net.Conn
-	br       *bufio.Reader
-	isClient bool
-	maxFrame int64
-	closed   bool
+	mu          sync.Mutex
+	writeMu     sync.Mutex
+	conn        net.Conn
+	br          *bufio.Reader
+	isClient    bool
+	maxFrame    int64
+	readTimeout time.Duration
+	writeTO     time.Duration
+	closed      bool
 }
 
 // DialWS opens an RFC 6455 WebSocket connection over TCP or TLS 1.2+ with SSRF protection.
@@ -115,25 +119,32 @@ func DialWS(ctx context.Context, rawURL string, cfg Config, tlsCfg *TLSConfig) (
 			fmt.Sprintf("WebSocket upgrade rejected with status %d", resp.StatusCode))
 	}
 	expectedAccept := computeAcceptKey(secKey)
-	if !strings.EqualFold(resp.Header.Get("Sec-WebSocket-Accept"), expectedAccept) && resp.Header.Get("Sec-WebSocket-Accept") != expectedAccept {
+	gotAccept := strings.TrimSpace(resp.Header.Get("Sec-WebSocket-Accept"))
+	if subtle.ConstantTimeCompare([]byte(gotAccept), []byte(expectedAccept)) != 1 {
 		_ = rawConn.Close()
 		return nil, errors.New(errors.CodeBadUpstream, http.StatusBadGateway, "invalid Sec-WebSocket-Accept digest")
 	}
 	return &WSConn{
-		conn:     rawConn,
-		br:       br,
-		isClient: true,
-		maxFrame: cfg.MaxFrameBytes,
+		conn:        rawConn,
+		br:          br,
+		isClient:    true,
+		maxFrame:    cfg.MaxFrameBytes,
+		readTimeout: cfg.RequestTimeout,
+		writeTO:     cfg.DialTimeout,
 	}, nil
 }
 
 // AcceptWS completes the server side of an RFC 6455 handshake on an HTTP hijacked connection.
 func AcceptWS(w http.ResponseWriter, r *http.Request, cfg Config) (*WSConn, error) {
 	cfg = cfg.normalized()
-	secKey := r.Header.Get("Sec-WebSocket-Key")
-	if secKey == "" {
-		http.Error(w, "missing Sec-WebSocket-Key", http.StatusBadRequest)
-		return nil, errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "missing Sec-WebSocket-Key")
+	secKey := strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key"))
+	if secKey == "" || strings.ContainsAny(secKey, "\r\n") {
+		http.Error(w, "invalid Sec-WebSocket-Key", http.StatusBadRequest)
+		return nil, errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "invalid Sec-WebSocket-Key")
+	}
+	if dec, err := base64.StdEncoding.DecodeString(secKey); err != nil || len(dec) != 16 {
+		http.Error(w, "invalid Sec-WebSocket-Key", http.StatusBadRequest)
+		return nil, errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "invalid Sec-WebSocket-Key")
 	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -154,10 +165,12 @@ func AcceptWS(w http.ResponseWriter, r *http.Request, cfg Config) (*WSConn, erro
 		return nil, err
 	}
 	return &WSConn{
-		conn:     conn,
-		br:       rw.Reader,
-		isClient: false,
-		maxFrame: cfg.MaxFrameBytes,
+		conn:        conn,
+		br:          rw.Reader,
+		isClient:    false,
+		maxFrame:    cfg.MaxFrameBytes,
+		readTimeout: cfg.RequestTimeout,
+		writeTO:     cfg.DialTimeout,
 	}, nil
 }
 
@@ -181,17 +194,34 @@ func (ws *WSConn) Recv(ctx context.Context) (WSMessage, error) {
 	if ws == nil || ws.conn == nil {
 		return WSMessage{}, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "WebSocket connection closed")
 	}
+	rto := ws.readTimeout
+	if rto <= 0 {
+		rto = 15 * time.Second
+	}
 	for {
-		if err := applyDeadline(ws.conn, ctx, DefaultConfig().RequestTimeout); err != nil {
+		if err := applyDeadline(ws.conn, ctx, rto); err != nil {
 			return WSMessage{}, err
 		}
 		var hdr [2]byte
 		if _, err := io.ReadFull(ws.br, hdr[:]); err != nil {
 			return WSMessage{}, errors.New(errors.CodeBadUpstream, http.StatusBadGateway, "WebSocket read failed").WithCause(err)
 		}
+		fin := (hdr[0] & 0x80) != 0
 		opcode := hdr[0] & 0x0F
 		masked := (hdr[1] & 0x80) != 0
+		if !ws.isClient && !masked {
+			_ = ws.Close()
+			return WSMessage{}, errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "client WebSocket frames must be masked")
+		}
+		if ws.isClient && masked {
+			_ = ws.Close()
+			return WSMessage{}, errors.New(errors.CodeBadUpstream, http.StatusBadGateway, "server WebSocket frames must not be masked")
+		}
 		plen := int64(hdr[1] & 0x7F)
+		if opcode >= 0x8 && (!fin || plen > 125) {
+			_ = ws.Close()
+			return WSMessage{}, errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "invalid WebSocket control frame")
+		}
 		switch plen {
 		case 126:
 			var ext [2]byte
@@ -250,7 +280,11 @@ func (ws *WSConn) writeFrame(ctx context.Context, opcode byte, payload []byte) e
 	}
 	ws.writeMu.Lock()
 	defer ws.writeMu.Unlock()
-	if err := applyDeadline(ws.conn, ctx, DefaultConfig().DialTimeout); err != nil {
+	wto := ws.writeTO
+	if wto <= 0 {
+		wto = 5 * time.Second
+	}
+	if err := applyDeadline(ws.conn, ctx, wto); err != nil {
 		return err
 	}
 

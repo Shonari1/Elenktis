@@ -6,6 +6,7 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -86,7 +87,15 @@ func checkGzipBomb(compressed []byte, maxRatio int, maxBytes uint64) error {
 	if maxBytes == 0 {
 		maxBytes = 16 << 20
 	}
-	limit := uint64(len(compressed)) * uint64(maxRatio)
+	if maxBytes > uint64(math.MaxInt64-1) {
+		maxBytes = uint64(math.MaxInt64 - 1)
+	}
+	var limit uint64
+	if uint64(len(compressed)) > maxBytes/uint64(maxRatio) {
+		limit = maxBytes
+	} else {
+		limit = uint64(len(compressed)) * uint64(maxRatio)
+	}
 	if limit < 64<<10 {
 		limit = 64 << 10
 	}
@@ -114,12 +123,20 @@ func verifyContentDigestSHA512(body []byte, headerVal string) error {
 		return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "missing Content-Digest sha-512 header")
 	}
 	sum := sha512.Sum512(body)
+	found := false
 	for _, part := range strings.Split(headerVal, ",") {
 		part = strings.TrimSpace(part)
 		if !strings.HasPrefix(strings.ToLower(part), "sha-512=") {
 			continue
 		}
-		enc := strings.Trim(part[8:], ": ")
+		if found {
+			return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "duplicate Content-Digest sha-512 entry")
+		}
+		found = true
+		enc := strings.TrimSpace(part[8:])
+		if strings.HasPrefix(enc, ":") && strings.HasSuffix(enc, ":") && len(enc) >= 2 {
+			enc = enc[1 : len(enc)-1]
+		}
 		got, err := base64.StdEncoding.DecodeString(enc)
 		if err != nil {
 			return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "malformed Content-Digest sha-512")
@@ -127,9 +144,11 @@ func verifyContentDigestSHA512(body []byte, headerVal string) error {
 		if !elcrypto.ConstantTimeEqual(got, sum[:]) {
 			return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "Content-Digest sha-512 mismatch")
 		}
-		return nil
 	}
-	return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "Content-Digest must include sha-512")
+	if !found {
+		return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "Content-Digest must include sha-512")
+	}
+	return nil
 }
 
 func baseMIME(ct string) string {

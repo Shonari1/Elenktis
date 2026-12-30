@@ -82,7 +82,7 @@ func FuzzArtifactLoadAndTelemetryRedact(f *testing.F) {
 	f.Add([]byte("ELEN\x02\x00\x01"))
 	f.Add([]byte("Authorization: Bearer secret_abc_123 https://user:pw@db.internal"))
 
-	cfg := artifacts.DefaultLoadConfig()
+	cfg := artifacts.DevLoadConfig()
 	cfg.MaxArtifactSize = 1 << 20
 	f.Fuzz(func(t *testing.T, data []byte) {
 		defer func() {

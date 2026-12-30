@@ -78,11 +78,12 @@ func (r *byteReader) readStr() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if int(l) > r.maxStrLen || int(l) > r.rem() {
+	if uint64(l) > uint64(r.maxStrLen) || uint64(l) > uint64(r.rem()) {
 		return "", artErr("ELEN-ART-0002", "string length out of bounds")
 	}
-	s := string(r.data[r.pos : r.pos+int(l)])
-	r.pos += int(l)
+	n := int(l)
+	s := string(r.data[r.pos : r.pos+n])
+	r.pos += n
 	return s, nil
 }
 
@@ -91,7 +92,7 @@ func (r *byteReader) readTags() ([]bytecode.TypeTag, error) {
 	if err != nil {
 		return nil, err
 	}
-	if int(n) > r.rem() {
+	if uint64(n) > uint64(r.rem()) {
 		return nil, artErr("ELEN-ART-0002", "tag slice out of bounds")
 	}
 	out := make([]bytecode.TypeTag, int(n))

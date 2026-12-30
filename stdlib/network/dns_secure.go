@@ -46,7 +46,10 @@ func NewSecureResolver(dohEndpoint, dotAddr, dotServer string) *SecureResolver {
 		DoTAddr:     strings.TrimSpace(dotAddr),
 		DoTServer:   strings.TrimSpace(dotServer),
 		Client: &http.Client{
-			Timeout:   4 * time.Second,
+			Timeout: 4 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 			Transport: &http.Transport{TLSClientConfig: tlsCfg.GoTLSConfig()},
 		},
 		NowFunc: time.Now,
@@ -63,7 +66,7 @@ func (sr *SecureResolver) LookupIPs(ctx context.Context, host string, cfg Config
 		return nil, fmt.Errorf("empty DNS host")
 	}
 	if lit := net.ParseIP(host); lit != nil {
-		if !cfg.AllowPrivateIPs && IsRestrictedIP(lit) {
+		if !isIPPermitted(lit, cfg) {
 			return nil, fmt.Errorf("restricted IP blocked: %s", lit)
 		}
 		return []net.IP{lit}, nil
@@ -95,7 +98,7 @@ func (sr *SecureResolver) LookupIPs(ctx context.Context, host string, cfg Config
 	}
 	filtered := make([]net.IP, 0, len(ips))
 	for _, ip := range ips {
-		if !cfg.AllowPrivateIPs && IsRestrictedIP(ip) {
+		if !isIPPermitted(ip, cfg) {
 			return nil, fmt.Errorf("restricted address %s resolved for %q", ip, host)
 		}
 		filtered = append(filtered, ip)
@@ -222,6 +225,7 @@ func (sr *SecureResolver) queryDoHType(ctx context.Context, host, qtype string) 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, 0, fmt.Errorf("DoH status %d", resp.StatusCode)
 	}
 	var out dohResponse

@@ -67,6 +67,7 @@ type mirrorJob struct {
 type MirrorPool struct {
 	jobs         chan mirrorJob
 	allowPrivate bool
+	client       *http.Client
 	wg           sync.WaitGroup
 	mu           sync.Mutex
 	closed       bool
@@ -74,9 +75,26 @@ type MirrorPool struct {
 
 // NewMirrorPool starts a bounded worker pool for SSRF-checked GET/HEAD traffic mirroring.
 func NewMirrorPool(allowPrivate bool) *MirrorPool {
+	netCfg := network.DefaultConfig()
+	netCfg.AllowPrivateIPs = allowPrivate
+	tr := &http.Transport{
+		DialContext: func(dCtx context.Context, netw, addr string) (net.Conn, error) {
+			return network.SafeDialContext(dCtx, netw, addr, netCfg)
+		},
+		TLSClientConfig:     network.NewTLSConfig().GoTLSConfig(),
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     60 * time.Second,
+	}
 	mp := &MirrorPool{
 		jobs:         make(chan mirrorJob, mirrorQueueCap),
 		allowPrivate: allowPrivate,
+		client: &http.Client{
+			Transport: tr,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 	for i := 0; i < mirrorWorkers; i++ {
 		mp.wg.Add(1)
@@ -94,6 +112,9 @@ func (mp *MirrorPool) Enqueue(spec *blueprint.MirrorPolicySpec, method, path, ra
 	if method != http.MethodGet && method != http.MethodHead {
 		return false
 	}
+	if srcHdrs != nil && strings.EqualFold(strings.TrimSpace(srcHdrs.Get("X-Elenktis-Mirror")), "true") {
+		return false
+	}
 	if spec.SamplePercent <= 0 {
 		return false
 	}
@@ -107,8 +128,8 @@ func (mp *MirrorPool) Enqueue(spec *blueprint.MirrorPolicySpec, method, path, ra
 	hdrs := make(http.Header)
 	for k, vals := range srcHdrs {
 		lk := strings.ToLower(k)
-		// Strip credentials, signatures, session tokens, forwarding, and hop-by-hop headers before mirroring.
-		if strippedMirrorHeaders[lk] {
+		// Strip credentials, signatures, session tokens, forwarding, internal, and hop-by-hop headers before mirroring.
+		if strippedMirrorHeaders[lk] || strings.HasPrefix(lk, "x-elenktis-internal-") {
 			continue
 		}
 		for _, v := range vals {
@@ -140,7 +161,7 @@ func (mp *MirrorPool) Enqueue(spec *blueprint.MirrorPolicySpec, method, path, ra
 	}
 }
 
-// Close stops accepting mirror jobs and waits for in-flight workers to finish.
+// Close stops accepting mirror jobs, waits for in-flight workers to finish, and releases idle sockets.
 func (mp *MirrorPool) Close() {
 	if mp == nil {
 		return
@@ -154,6 +175,9 @@ func (mp *MirrorPool) Close() {
 	close(mp.jobs)
 	mp.mu.Unlock()
 	mp.wg.Wait()
+	if mp.client != nil {
+		mp.client.CloseIdleConnections()
+	}
 }
 
 func (mp *MirrorPool) worker() {
@@ -168,10 +192,15 @@ func (mp *MirrorPool) sendOne(job mirrorJob) {
 	if err != nil || (base.Scheme != "https" && base.Scheme != "http") || base.Hostname() == "" || base.User != nil {
 		return
 	}
-	if base.Scheme == "http" && !job.insecureAllowHTTP && !mp.allowPrivate {
+	// Plaintext HTTP requires explicit InsecureAllowHTTP independently of allowPrivate.
+	if base.Scheme == "http" && !job.insecureAllowHTTP {
 		return
 	}
-	targetURL := strings.TrimRight(base.Scheme+"://"+base.Host, "/") + job.path
+	joinedPath := strings.TrimRight(base.Path, "/") + "/" + strings.TrimLeft(job.path, "/")
+	if base.Path == "" || base.Path == "/" {
+		joinedPath = job.path
+	}
+	targetURL := strings.TrimRight(base.Scheme+"://"+base.Host, "/") + joinedPath
 	if job.rawQuery != "" {
 		targetURL += "?" + job.rawQuery
 	}
@@ -182,25 +211,7 @@ func (mp *MirrorPool) sendOne(job mirrorJob) {
 		return
 	}
 	req.Header = job.headers
-
-	netCfg := network.DefaultConfig()
-	netCfg.AllowPrivateIPs = mp.allowPrivate
-	netCfg.DialTimeout = job.timeout
-	netCfg.RequestTimeout = job.timeout
-
-	client := &http.Client{
-		Timeout: job.timeout,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-		Transport: &http.Transport{
-			DialContext: func(dCtx context.Context, netw, addr string) (net.Conn, error) {
-				return network.SafeDialContext(dCtx, netw, addr, netCfg)
-			},
-			TLSClientConfig: network.NewTLSConfig().GoTLSConfig(),
-		},
-	}
-	resp, err := client.Do(req)
+	resp, err := mp.client.Do(req)
 	if err != nil {
 		return
 	}

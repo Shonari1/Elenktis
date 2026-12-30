@@ -40,7 +40,7 @@ func cmdProxyClientGen(args []string, stdout, stderr io.Writer, jsonMode bool) i
 	if target == "" {
 		return emitUsageError(stderr, jsonMode, "proxy client-gen", "missing required <artifact.elrp> argument")
 	}
-	bundle, err := artifacts.LoadFile(target, artifacts.DefaultLoadConfig())
+	bundle, err := artifacts.LoadFile(target, artifacts.DevLoadConfig())
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy client-gen", "ELEN-ART-0002", err.Error())
 	}

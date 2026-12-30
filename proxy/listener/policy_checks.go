@@ -2,6 +2,7 @@ package listener
 
 import (
 	"context"
+	"strconv"
 
 	"elenktis/proxy/authentication"
 	"elenktis/proxy/authorization"
@@ -41,10 +42,11 @@ func (s *Server) enforceSignatureAndReplay(ctx context.Context, norm *normalize.
 	if res.Nonce == "" && route.Request.ReplayProtection != nil && !route.Request.ReplayProtection.NonceRequired {
 		return nil
 	}
-	scope := route.Request.ID
-	if id != nil && id.Subject != "" {
-		scope += ":" + id.Subject
+	subj := ""
+	if id != nil {
+		subj = id.Subject
 	}
+	scope := strconv.Itoa(len(route.Request.ID)) + ":" + route.Request.ID + "|" + strconv.Itoa(len(subj)) + ":" + subj
 	return s.replay.Consume(ctx, scope, res.Nonce, res.TTL)
 }
 

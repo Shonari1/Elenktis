@@ -29,7 +29,7 @@ func cmdProxyStateServer(args []string, stdout, stderr io.Writer, jsonMode bool)
 		token = os.Getenv("ELEN_REPLAY_TOKEN")
 	}
 	tlsCert, tlsKey := "", ""
-	devHTTP, allowPriv := false, true
+	devHTTP, allowPriv := false, false
 
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -48,6 +48,8 @@ func cmdProxyStateServer(args []string, stdout, stderr io.Writer, jsonMode bool)
 		switch {
 		case a == "--dev" || a == "--dev-http":
 			devHTTP = true
+		case a == "--allow-private-redis":
+			allowPriv = true
 		case a == "--deny-private-redis":
 			allowPriv = false
 		case func() bool { v, ok := consumeFlagVal("--listen"); val = v; return ok }():
@@ -71,8 +73,8 @@ func cmdProxyStateServer(args []string, stdout, stderr io.Writer, jsonMode bool)
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy state-server", "ELEN-CLI-0030", err.Error())
 	}
-	if tlsCfg == nil && !devHTTP && !isLoopbackListenAddr(listenAddr) {
-		return emitUsageError(stderr, jsonMode, "proxy state-server", "--tls-cert and --tls-key required for non-loopback --listen unless --dev-http is set")
+	if tlsCfg == nil && !isLoopbackListenAddr(listenAddr) {
+		return emitUsageError(stderr, jsonMode, "proxy state-server", "--tls-cert and --tls-key required for non-loopback --listen")
 	}
 
 	if strings.TrimSpace(token) == "" && !devHTTP {
@@ -89,7 +91,11 @@ func cmdProxyStateServer(args []string, stdout, stderr io.Writer, jsonMode bool)
 	)
 
 	if strings.TrimSpace(redisURL) != "" {
-		if u, err := url.Parse(strings.TrimSpace(redisURL)); err == nil && strings.EqualFold(u.Scheme, "redis") && !devHTTP {
+		u, err := url.Parse(strings.TrimSpace(redisURL))
+		if err != nil {
+			return emitUsageError(stderr, jsonMode, "proxy state-server", fmt.Sprintf("invalid --redis-url: %v", err))
+		}
+		if strings.EqualFold(u.Scheme, "redis") && !devHTTP {
 			return emitUsageError(stderr, jsonMode, "proxy state-server", "redis:// requires --dev-http; use rediss:// in production")
 		}
 		cli, err := redisclient.New(redisclient.Config{URL: redisURL, AllowPrivateIPs: allowPriv})
@@ -130,11 +136,12 @@ func cmdProxyStateServer(args []string, stdout, stderr io.Writer, jsonMode bool)
 	mux.Handle("/ratelimit/", http.StripPrefix("/ratelimit", rlHandler))
 	mux.Handle("/session/", http.StripPrefix("/session", sessHandler))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		if err := pingFn(r.Context()); err != nil {
-			http.Error(w, `{"status":"unavailable"}`, http.StatusServiceUnavailable)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"unavailable"}`))
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"status":"ok","backend":%q}`, backendKind)
 	})
 
@@ -151,6 +158,7 @@ func cmdProxyStateServer(args []string, stdout, stderr io.Writer, jsonMode bool)
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16384,
 	}
 
 	if jsonMode {

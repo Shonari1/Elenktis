@@ -19,11 +19,11 @@ func cmdProxyDiff(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	if len(args) != 2 {
 		return emitUsageError(stderr, jsonMode, "proxy diff", "usage: elen proxy diff <old.elrp> <new.elrp>")
 	}
-	oldB, err := artifacts.LoadFile(args[0], artifacts.DefaultLoadConfig())
+	oldB, err := artifacts.LoadFile(args[0], artifacts.DevLoadConfig())
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy diff", "ELEN-ART-0002", err.Error())
 	}
-	newB, err := artifacts.LoadFile(args[1], artifacts.DefaultLoadConfig())
+	newB, err := artifacts.LoadFile(args[1], artifacts.DevLoadConfig())
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy diff", "ELEN-ART-0002", err.Error())
 	}
@@ -152,7 +152,7 @@ func cmdProxyOpenAPI(args []string, stdout, stderr io.Writer, jsonMode bool) int
 
 func loadManifestFromTarget(target string) (*blueprint.Manifest, error) {
 	if strings.HasSuffix(target, ".elrp") {
-		b, err := artifacts.LoadFile(target, artifacts.DefaultLoadConfig())
+		b, err := artifacts.LoadFile(target, artifacts.DevLoadConfig())
 		if err != nil {
 			return nil, err
 		}
@@ -170,7 +170,7 @@ func loadManifestFromTarget(target string) (*blueprint.Manifest, error) {
 	if dec.Header.Kind != artifact.KindELRP {
 		return nil, fmt.Errorf("target contains no proxy declarations")
 	}
-	b, err := artifacts.LoadBytes(raw, artifacts.DefaultLoadConfig())
+	b, err := artifacts.LoadBytes(raw, artifacts.DevLoadConfig())
 	if err != nil {
 		return nil, err
 	}

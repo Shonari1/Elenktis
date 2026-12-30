@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -12,12 +13,14 @@ import (
 )
 
 // MeshSession encrypts userspace overlay frames using ML-KEM-768 derived
-// AES-256-GCM keys with a 64-bit sliding anti-replay window and epoch rotation.
+// directional AES-256-GCM keys with a 64-bit sliding anti-replay window and epoch rotation.
 type MeshSession struct {
 	mu          sync.Mutex
 	peerID      string
 	epoch       uint32
-	aead        cipher.AEAD
+	isInitiator bool
+	txAEAD      cipher.AEAD
+	rxAEAD      cipher.AEAD
 	txSeq       uint64
 	rxMaxSeq    uint64
 	rxWindow    uint64
@@ -34,49 +37,87 @@ type MeshPeer struct {
 	RotatedAt time.Time `json:"rotated_at"`
 }
 
-// NewMeshSession derives an AES-256-GCM session from an ML-KEM-768 shared secret.
-func NewMeshSession(peerID string, epoch uint32, sharedSecret []byte, rotateAfter time.Duration) (*MeshSession, error) {
+func deriveDirectionalAEADs(sharedSecret []byte, isInitiator bool) (txAEAD, rxAEAD cipher.AEAD, err error) {
+	i2rInput := make([]byte, 0, len("elenktis-mesh-v1:i2r:")+len(sharedSecret))
+	i2rInput = append(i2rInput, "elenktis-mesh-v1:i2r:"...)
+	i2rInput = append(i2rInput, sharedSecret...)
+	i2rKey := elcrypto.SHA512(i2rInput)[:32]
+
+	r2iInput := make([]byte, 0, len("elenktis-mesh-v1:r2i:")+len(sharedSecret))
+	r2iInput = append(r2iInput, "elenktis-mesh-v1:r2i:"...)
+	r2iInput = append(r2iInput, sharedSecret...)
+	r2iKey := elcrypto.SHA512(r2iInput)[:32]
+
+	i2rBlk, err := aes.NewCipher(i2rKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	i2rAEAD, err := cipher.NewGCM(i2rBlk)
+	if err != nil {
+		return nil, nil, err
+	}
+	r2iBlk, err := aes.NewCipher(r2iKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	r2iAEAD, err := cipher.NewGCM(r2iBlk)
+	if err != nil {
+		return nil, nil, err
+	}
+	if isInitiator {
+		return i2rAEAD, r2iAEAD, nil
+	}
+	return r2iAEAD, i2rAEAD, nil
+}
+
+// NewDirectionalMeshSession derives separate initiator→responder and responder→initiator
+// AES-256-GCM keys from an ML-KEM-768 shared secret so bidirectional traffic never reuses (key, nonce).
+func NewDirectionalMeshSession(peerID string, epoch uint32, sharedSecret []byte, isInitiator bool, rotateAfter time.Duration) (*MeshSession, error) {
 	if len(sharedSecret) < 32 {
 		return nil, fmt.Errorf("shared secret must be at least 32 bytes")
 	}
 	if rotateAfter <= 0 {
 		rotateAfter = 15 * time.Minute
 	}
-	key := elcrypto.SHA512(append([]byte("elenktis-mesh-v1:"), sharedSecret...))[:32]
-	blk, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(blk)
+	txAEAD, rxAEAD, err := deriveDirectionalAEADs(sharedSecret, isInitiator)
 	if err != nil {
 		return nil, err
 	}
 	return &MeshSession{
 		peerID:      peerID,
 		epoch:       epoch,
-		aead:        aead,
+		isInitiator: isInitiator,
+		txAEAD:      txAEAD,
+		rxAEAD:      rxAEAD,
 		rotatedAt:   time.Now().UTC(),
 		rotateAfter: rotateAfter,
 	}, nil
 }
 
-// HandshakeInitiator creates an ML-KEM-768 ciphertext and MeshSession for the peer's public key.
+// NewMeshSession derives an initiator-role AES-256-GCM session from an ML-KEM-768 shared secret.
+// Callers establishing bidirectional peers must use HandshakeInitiator/HandshakeResponder or
+// NewDirectionalMeshSession with opposite isInitiator roles so keys are never shared in both directions.
+func NewMeshSession(peerID string, epoch uint32, sharedSecret []byte, rotateAfter time.Duration) (*MeshSession, error) {
+	return NewDirectionalMeshSession(peerID, epoch, sharedSecret, true, rotateAfter)
+}
+
+// HandshakeInitiator creates an ML-KEM-768 ciphertext and initiator-role MeshSession for the peer's public key.
 func HandshakeInitiator(peerID string, peerEncapKey []byte, epoch uint32) (ciphertext []byte, sess *MeshSession, err error) {
 	shared, ct, err := elcrypto.MLKEM768Encapsulate(peerEncapKey)
 	if err != nil {
 		return nil, nil, err
 	}
-	sess, err = NewMeshSession(peerID, epoch, shared, 15*time.Minute)
+	sess, err = NewDirectionalMeshSession(peerID, epoch, shared, true, 15*time.Minute)
 	return ct, sess, err
 }
 
-// HandshakeResponder decapsulates an ML-KEM-768 ciphertext into a matching MeshSession.
+// HandshakeResponder decapsulates an ML-KEM-768 ciphertext into a matching responder-role MeshSession.
 func HandshakeResponder(peerID string, decapSeed, ciphertext []byte, epoch uint32) (*MeshSession, error) {
 	shared, err := elcrypto.MLKEM768Decapsulate(decapSeed, ciphertext)
 	if err != nil {
 		return nil, err
 	}
-	return NewMeshSession(peerID, epoch, shared, 15*time.Minute)
+	return NewDirectionalMeshSession(peerID, epoch, shared, false, 15*time.Minute)
 }
 
 // NeedsRotation reports whether the session key has reached its rotation interval.
@@ -86,16 +127,17 @@ func (s *MeshSession) NeedsRotation(now time.Time) bool {
 	return now.Sub(s.rotatedAt) >= s.rotateAfter
 }
 
-// Rotate swaps in a new ML-KEM-768 derived session key and resets frame counters safely.
+// Rotate swaps in a new ML-KEM-768 derived directional session key pair and resets frame counters safely.
 // The new epoch must be strictly greater than the current epoch to prevent AES-GCM nonce reuse.
 func (s *MeshSession) Rotate(epoch uint32, sharedSecret []byte) error {
 	s.mu.Lock()
 	curEpoch := s.epoch
+	isInit := s.isInitiator
 	s.mu.Unlock()
 	if epoch <= curEpoch {
 		return fmt.Errorf("mesh rotation epoch %d must exceed current epoch %d", epoch, curEpoch)
 	}
-	next, err := NewMeshSession(s.peerID, epoch, sharedSecret, s.rotateAfter)
+	next, err := NewDirectionalMeshSession(s.peerID, epoch, sharedSecret, isInit, s.rotateAfter)
 	if err != nil {
 		return err
 	}
@@ -105,7 +147,8 @@ func (s *MeshSession) Rotate(epoch uint32, sharedSecret []byte) error {
 		return fmt.Errorf("mesh rotation epoch %d must exceed current epoch %d", epoch, s.epoch)
 	}
 	s.epoch = next.epoch
-	s.aead = next.aead
+	s.txAEAD = next.txAEAD
+	s.rxAEAD = next.rxAEAD
 	s.txSeq = 0
 	s.rxMaxSeq = 0
 	s.rxWindow = 0
@@ -113,19 +156,33 @@ func (s *MeshSession) Rotate(epoch uint32, sharedSecret []byte) error {
 	return nil
 }
 
-// Seal encrypts a payload frame as [epoch:4][seq:8][ciphertext+tag].
-func (s *MeshSession) Seal(payload []byte) []byte {
+// SealChecked encrypts a payload frame as [epoch:4][seq:8][ciphertext+tag], returning an error if txSeq is exhausted.
+func (s *MeshSession) SealChecked(payload []byte) ([]byte, error) {
 	s.mu.Lock()
+	if s.txSeq == math.MaxUint64 {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("mesh session tx sequence exhausted; key rotation required")
+	}
 	s.txSeq++
 	seq := s.txSeq
 	epoch := s.epoch
-	aead := s.aead
+	aead := s.txAEAD
 	s.mu.Unlock()
 
 	var hdr [12]byte
 	binary.BigEndian.PutUint32(hdr[:4], epoch)
 	binary.BigEndian.PutUint64(hdr[4:], seq)
-	return aead.Seal(hdr[:], hdr[:], payload, hdr[:])
+	return aead.Seal(hdr[:], hdr[:], payload, hdr[:]), nil
+}
+
+// Seal encrypts a payload frame as [epoch:4][seq:8][ciphertext+tag].
+// Panics instead of wrapping txSeq if the 64-bit sequence counter is exhausted.
+func (s *MeshSession) Seal(payload []byte) []byte {
+	frame, err := s.SealChecked(payload)
+	if err != nil {
+		panic(err)
+	}
+	return frame
 }
 
 // Open authenticates, decrypts, and replay-checks a sealed overlay frame.
@@ -146,7 +203,7 @@ func (s *MeshSession) Open(frame []byte) ([]byte, error) {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("mesh epoch mismatch: got %d want %d", epoch, s.epoch)
 	}
-	aead := s.aead
+	aead := s.rxAEAD
 	s.mu.Unlock()
 
 	plain, err := aead.Open(nil, frame[:12], frame[12:], frame[:12])

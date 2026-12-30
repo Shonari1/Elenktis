@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"math"
 	"os"
 
@@ -47,17 +48,29 @@ type LoadConfig struct {
 	MaxSections      int
 	MaxStringLen     int
 	RequireSignature bool
+	AllowUnsigned    bool
 	VerifyNoSecrets  bool
 }
 
 // DefaultLoadConfig returns hardened production defaults for .elrp bundle loading.
+// Publisher signatures are required by default; use DevLoadConfig only for explicit dev/inspect flows.
 func DefaultLoadConfig() LoadConfig {
 	return LoadConfig{
-		MaxArtifactSize: 64 << 20,
-		MaxSections:     32,
-		MaxStringLen:    1 << 20,
-		VerifyNoSecrets: true,
+		MaxArtifactSize:  64 << 20,
+		MaxSections:      32,
+		MaxStringLen:     1 << 20,
+		RequireSignature: true,
+		AllowUnsigned:    false,
+		VerifyNoSecrets:  true,
 	}
+}
+
+// DevLoadConfig returns relaxed loader settings permitting unsigned .elrp bundles for local dev or inspection.
+func DevLoadConfig() LoadConfig {
+	cfg := DefaultLoadConfig()
+	cfg.RequireSignature = false
+	cfg.AllowUnsigned = true
+	return cfg
 }
 
 // BundleHeader captures verified artifact headers and integrity trailers.
@@ -124,11 +137,38 @@ type sectionEntry struct {
 	length uint64
 }
 
-// LoadFile reads and verifies an .elrp artifact from disk.
+// LoadFile opens and reads an .elrp artifact with strict regular-file and size bounds
+// enforced before allocating memory for the full payload.
 func LoadFile(path string, cfg LoadConfig) (*VerifiedBundle, error) {
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, artErr("ELEN-ART-0001", fmt.Sprintf("open .elrp artifact %q: %v", path, err))
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, artErr("ELEN-ART-0001", fmt.Sprintf("stat .elrp artifact %q: %v", path, err))
+	}
+	if !info.Mode().IsRegular() {
+		return nil, artErr("ELEN-ART-0003", "artifact path must be a regular file")
+	}
+	maxSize := cfg.MaxArtifactSize
+	if maxSize == 0 {
+		maxSize = DefaultLoadConfig().MaxArtifactSize
+	}
+	if maxSize > uint64(math.MaxInt64-1) {
+		return nil, artErr("ELEN-ART-0003", "configured MaxArtifactSize exceeds supported limit")
+	}
+	if info.Size() < 0 || uint64(info.Size()) > maxSize {
+		return nil, artErr("ELEN-ART-0003", "artifact size exceeds configured limit")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, int64(maxSize)+1))
 	if err != nil {
 		return nil, artErr("ELEN-ART-0001", fmt.Sprintf("read .elrp artifact %q: %v", path, err))
+	}
+	if uint64(len(raw)) > maxSize {
+		return nil, artErr("ELEN-ART-0003", "artifact size exceeds configured limit")
 	}
 	return LoadBytes(raw, cfg)
 }
@@ -257,7 +297,7 @@ func LoadBytes(data []byte, cfg LoadConfig) (*VerifiedBundle, error) {
 	if uint64(trailerOff)+68+uint64(sigLen) != uint64(len(data)) {
 		return nil, artErr("ELEN-ART-0008", "trailing signature length mismatch")
 	}
-	if cfg.RequireSignature && sigLen == 0 {
+	if (cfg.RequireSignature || !cfg.AllowUnsigned) && sigLen == 0 {
 		return nil, artErr("ELEN-ART-0008", "trusted publisher signature required")
 	}
 	calc := sha512.Sum512(data[:trailerOff])

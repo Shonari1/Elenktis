@@ -145,7 +145,7 @@ func (c *Client) Ping(ctx context.Context) error {
 		return err
 	}
 	s, _ := val.(string)
-	if s != "" && !strings.EqualFold(s, "PONG") {
+	if s == "" || !strings.EqualFold(s, "PONG") {
 		return fmt.Errorf("unexpected PING response %q", s)
 	}
 	return nil
@@ -232,7 +232,7 @@ func (c *Client) Do(ctx context.Context, args ...string) (any, error) {
 		return nil, err
 	}
 	val, err := c.execOnConn(ctx, cn, args...)
-	if err != nil && fromPool && isTransientConnErr(err) && isIdempotentRedisCmd(args) {
+	if err != nil && fromPool && ctx.Err() == nil && isTransientConnErr(err) && isIdempotentRedisCmd(args) {
 		_ = cn.nc.Close()
 		cn, _, err = c.acquireFresh(ctx)
 		if err != nil {

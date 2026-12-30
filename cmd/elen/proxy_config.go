@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -77,11 +78,37 @@ type proxyRuntimeConfig struct {
 	ResourceLoader         *remoteAdapterJSON            `json:"resource_loader,omitempty"`
 }
 
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("path is not a regular file")
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file size %d exceeds limit %d", info.Size(), maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds limit %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
 func loadProxyRuntimeConfig(path string) (*proxyRuntimeConfig, error) {
 	if strings.TrimSpace(path) == "" {
 		return &proxyRuntimeConfig{}, nil
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readBoundedRegularFile(path, 1<<20)
 	if err != nil {
 		return nil, fmt.Errorf("read proxy runtime config: %w", err)
 	}
@@ -90,6 +117,9 @@ func loadProxyRuntimeConfig(path string) (*proxyRuntimeConfig, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("parse proxy runtime config: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("parse proxy runtime config: trailing content")
 	}
 	return &cfg, nil
 }
@@ -118,7 +148,7 @@ func buildTLSServerConfigWithClientCA(certPath, keyPath, clientCAPath, label str
 		Certificates:     []tls.Certificate{cert},
 	}
 	if strings.TrimSpace(clientCAPath) != "" {
-		pemBytes, err := os.ReadFile(clientCAPath)
+		pemBytes, err := readBoundedRegularFile(clientCAPath, 2<<20)
 		if err != nil {
 			return nil, fmt.Errorf("failed reading %s client CA bundle: %w", label, err)
 		}
@@ -219,10 +249,11 @@ func buildAuthenticatorFromConfigWithJWKS(cfg *proxyRuntimeConfig, sessions *aut
 		}
 		if j.ClockSkew != "" {
 			d, err := time.ParseDuration(j.ClockSkew)
-			if err != nil {
-				return nil, fmt.Errorf("invalid jwt.clock_skew %q: %w", j.ClockSkew, err)
+			if err != nil || d < 0 {
+				return nil, fmt.Errorf("invalid jwt.clock_skew %q", j.ClockSkew)
 			}
 			jwtCfg.ClockSkew = d
+			jwtCfg.HasClockSkew = true
 		}
 		for kid, b64 := range j.MLDSA65Keys {
 			b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
@@ -253,7 +284,11 @@ func buildAuthenticatorFromConfigWithJWKS(cfg *proxyRuntimeConfig, sessions *aut
 		}
 		var cbCooldown time.Duration
 		if cfg.CircuitBreakerCooldown != "" {
-			cbCooldown, _ = time.ParseDuration(cfg.CircuitBreakerCooldown)
+			var err error
+			cbCooldown, err = time.ParseDuration(cfg.CircuitBreakerCooldown)
+			if err != nil || cbCooldown < 0 {
+				return nil, fmt.Errorf("invalid circuit_breaker_cooldown %q", cfg.CircuitBreakerCooldown)
+			}
 		}
 		authCfg.Introspector = newRemoteIntrospectorWithOptions(
 			cfg.Introspection.Endpoint,
@@ -299,7 +334,7 @@ func buildSignatureVerifierFromConfig(cfg *proxyRuntimeConfig) (*signatures.Veri
 	}
 	return signatures.NewVerifier(func(keyID string, id *authentication.Identity) (*authentication.KeyMaterial, error) {
 		if id != nil && (len(id.SigningKey.MLDSA65Pub) > 0 || len(id.SigningKey.MLDSA87Pub) > 0 || len(id.SigningKey.HMACSecret) > 0) {
-			if id.SigningKey.KeyID == "" || id.SigningKey.KeyID == keyID {
+			if id.SigningKey.KeyID != "" && id.SigningKey.KeyID == keyID {
 				km := id.SigningKey
 				return &km, nil
 			}

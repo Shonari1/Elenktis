@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -30,7 +29,7 @@ func cmdConnector(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	if *edgeAddr == "" || *connID == "" || *keyFile == "" {
 		return emitUsageError(stderr, jsonMode, "connector", "--edge, --id, and --key are required")
 	}
-	rawHex, err := os.ReadFile(*keyFile)
+	rawHex, err := readBoundedRegularFile(*keyFile, 64<<10)
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "connector", "ELEN-CLI-0201", fmt.Sprintf("read key file: %v", err))
 	}

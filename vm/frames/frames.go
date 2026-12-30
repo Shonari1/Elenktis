@@ -21,14 +21,34 @@ type LockHold struct {
 
 // Frame represents a single function invocation on the VM call stack.
 type Frame struct {
-	Func      *bytecode.FuncChunk
-	PC        int
-	Locals    []memory.Value
-	LocalInit []bool
-	StackBase int
-	Defers    []uint32
-	Arenas    []uint16
-	Locks     []LockHold
+	Func       *bytecode.FuncChunk
+	PC         int
+	Locals     []memory.Value
+	LocalInit  []bool
+	LocalAlive []*bool
+	StackBase  int
+	Defers     []uint32
+	Arenas     []uint16
+	Locks      []LockHold
+}
+
+// InvalidateLocal marks local slot lid dead so any outstanding reference traps on use.
+func (f *Frame) InvalidateLocal(lid uint32) {
+	if f == nil || int(lid) >= len(f.LocalAlive) {
+		return
+	}
+	if f.LocalAlive[lid] != nil {
+		*f.LocalAlive[lid] = false
+		f.LocalAlive[lid] = nil
+	}
+}
+
+// RefreshLocalAlive allocates a fresh liveness token for local slot lid after revoking the old one.
+func (f *Frame) RefreshLocalAlive(lid uint32) *bool {
+	f.InvalidateLocal(lid)
+	alive := true
+	f.LocalAlive[lid] = &alive
+	return &alive
 }
 
 // PushLock appends an acquired lock hold onto the frame's LIFO lock list.
@@ -122,23 +142,97 @@ func (cs *CallStack) PushFrame(fn *bytecode.FuncChunk, args []memory.Value) (*Fr
 	if err := cs.meter.RecordCallDepth(len(cs.frames) + 1); err != nil {
 		return nil, err
 	}
+	if len(fn.ParamTypes) > len(fn.LocalTypes) {
+		return nil, errors.New(errors.CodeVMTrap, http.StatusInternalServerError,
+			fmt.Sprintf("invalid bytecode function %q: param count %d exceeds local slots %d", fn.Name, len(fn.ParamTypes), len(fn.LocalTypes)))
+	}
+	if len(args) != len(fn.ParamTypes) {
+		return nil, errors.New(errors.CodeVMTrap, http.StatusInternalServerError,
+			fmt.Sprintf("call arity mismatch calling %q: expected %d args, got %d", fn.Name, len(fn.ParamTypes), len(args)))
+	}
+	for i, arg := range args {
+		if !ValueMatchesTypeTag(arg, fn.ParamTypes[i]) {
+			return nil, errors.New(errors.CodeVMTrap, http.StatusInternalServerError,
+				fmt.Sprintf("argument %d type mismatch calling %q: expected %s, got kind %d", i, fn.Name, fn.ParamTypes[i], arg.Kind))
+		}
+	}
 	locals := make([]memory.Value, len(fn.LocalTypes))
 	init := make([]bool, len(fn.LocalTypes))
+	alive := make([]*bool, len(fn.LocalTypes))
 	for i := range locals {
 		locals[i] = memory.UnitVal()
 	}
-	for i := 0; i < len(args) && i < len(locals); i++ {
-		locals[i] = args[i]
+	for i, arg := range args {
+		locals[i] = arg
 		init[i] = true
+		flag := true
+		alive[i] = &flag
 	}
 	cs.frames = append(cs.frames, Frame{
-		Func:      fn,
-		PC:        0,
-		Locals:    locals,
-		LocalInit: init,
-		StackBase: len(cs.stack),
+		Func:       fn,
+		PC:         0,
+		Locals:     locals,
+		LocalInit:  init,
+		LocalAlive: alive,
+		StackBase:  len(cs.stack),
 	})
 	return &cs.frames[len(cs.frames)-1], nil
+}
+
+// ValueMatchesTypeTag reports whether runtime value v satisfies bytecode parameter type tag.
+func ValueMatchesTypeTag(v memory.Value, tag bytecode.TypeTag) bool {
+	switch tag {
+	case bytecode.TypeAny:
+		return true
+	case bytecode.TypeUnit:
+		return v.Kind == memory.ValUnit || v.Kind == memory.ValNull
+	case bytecode.TypeBool:
+		return v.Kind == memory.ValBool
+	case bytecode.TypeInt:
+		return v.Kind == memory.ValInt
+	case bytecode.TypeUInt:
+		return v.Kind == memory.ValUInt || (v.Kind == memory.ValInt && v.Int >= 0)
+	case bytecode.TypeFloat:
+		return v.Kind == memory.ValFloat || v.Kind == memory.ValInt
+	case bytecode.TypeString:
+		return v.Kind == memory.ValString
+	case bytecode.TypeBytes:
+		return v.Kind == memory.ValBytes
+	case bytecode.TypeDuration:
+		return v.Kind == memory.ValDuration || v.Kind == memory.ValInt
+	case bytecode.TypeUUID:
+		return v.Kind == memory.ValUUID || v.Kind == memory.ValString
+	case bytecode.TypeOption:
+		return v.Kind == memory.ValOption || v.Kind == memory.ValNull
+	case bytecode.TypeResult:
+		return v.Kind == memory.ValResult
+	case bytecode.TypeError:
+		return v.Kind == memory.ValError
+	case bytecode.TypeArray, bytecode.TypeList:
+		return v.Kind == memory.ValArray || v.Kind == memory.ValList
+	case bytecode.TypeMap:
+		return v.Kind == memory.ValMap
+	case bytecode.TypeSet:
+		return v.Kind == memory.ValSet
+	case bytecode.TypeStruct:
+		return v.Kind == memory.ValStruct || v.Kind == memory.ValProxyObj
+	case bytecode.TypeEnum:
+		return v.Kind == memory.ValEnum
+	case bytecode.TypeTask:
+		return v.Kind == memory.ValTask || v.Kind == memory.ValTaskGroup
+	case bytecode.TypeRef, bytecode.TypeMutRef:
+		return v.Kind == memory.ValRef
+	case bytecode.TypeClosure:
+		return v.Kind == memory.ValClosure
+	case bytecode.TypeArena:
+		return v.Kind == memory.ValArena
+	case bytecode.TypeChannel:
+		return v.Kind == memory.ValChannel
+	case bytecode.TypeProxy:
+		return v.Kind == memory.ValProxyObj || v.Kind == memory.ValStruct || v.Kind == memory.ValMap
+	default:
+		return false
+	}
 }
 
 // PopFrame removes the active top frame and restores the operand stack to its base.
@@ -147,6 +241,9 @@ func (cs *CallStack) PopFrame() (Frame, error) {
 		return Frame{}, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "VM call stack underflow")
 	}
 	top := cs.frames[len(cs.frames)-1]
+	for i := range top.LocalAlive {
+		top.InvalidateLocal(uint32(i))
+	}
 	cs.frames = cs.frames[:len(cs.frames)-1]
 	if top.StackBase <= len(cs.stack) {
 		cs.stack = cs.stack[:top.StackBase]

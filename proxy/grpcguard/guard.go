@@ -4,6 +4,7 @@ package grpcguard
 
 import (
 	"encoding/binary"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -43,10 +44,15 @@ func Validate(r *http.Request, body []byte, spec *blueprint.GRPCPolicySpec) (tim
 			return 0, errors.New(errors.CodeForbidden, http.StatusForbidden, "gRPC method not allowlisted")
 		}
 	}
-	if spec.MaxMessageBytes > 0 && len(body) >= 5 {
-		msgLen := int(binary.BigEndian.Uint32(body[1:5]))
-		if msgLen < 0 || msgLen > spec.MaxMessageBytes {
-			return 0, errors.New(errors.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "gRPC message exceeds maximum frame size")
+	if len(body) >= 5 {
+		if body[0] != 0 && body[0] != 1 {
+			return 0, errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "invalid gRPC frame compression flag")
+		}
+		if spec.MaxMessageBytes > 0 {
+			msgLen := uint64(binary.BigEndian.Uint32(body[1:5]))
+			if msgLen > uint64(spec.MaxMessageBytes) {
+				return 0, errors.New(errors.CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "gRPC message exceeds maximum frame size")
+			}
 		}
 	}
 	var timeout time.Duration
@@ -76,22 +82,27 @@ func ParseTimeout(v string) (time.Duration, error) {
 	if err != nil || n < 0 {
 		return 0, errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "bad grpc-timeout value")
 	}
+	var mult time.Duration
 	switch unit {
 	case 'H':
-		return time.Duration(n) * time.Hour, nil
+		mult = time.Hour
 	case 'M':
-		return time.Duration(n) * time.Minute, nil
+		mult = time.Minute
 	case 'S':
-		return time.Duration(n) * time.Second, nil
+		mult = time.Second
 	case 'm':
-		return time.Duration(n) * time.Millisecond, nil
+		mult = time.Millisecond
 	case 'u':
-		return time.Duration(n) * time.Microsecond, nil
+		mult = time.Microsecond
 	case 'n':
-		return time.Duration(n) * time.Nanosecond, nil
+		mult = time.Nanosecond
 	default:
 		return 0, errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "unknown grpc-timeout unit")
 	}
+	if n > math.MaxInt64/int64(mult) {
+		return 0, errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "grpc-timeout overflows duration")
+	}
+	return time.Duration(n) * mult, nil
 }
 
 // ForwardTrailers copies only safe gRPC trailers from upstream response to client ResponseWriter.
@@ -101,7 +112,11 @@ func ForwardTrailers(dst http.ResponseWriter, src http.Header) {
 	}
 	for _, k := range SafeTrailers {
 		if vals := src.Values(k); len(vals) > 0 {
-			dst.Header().Add(http.TrailerPrefix+k, vals[0])
+			v := vals[0]
+			if strings.ContainsAny(v, "\r\n") {
+				continue
+			}
+			dst.Header().Set(http.TrailerPrefix+k, v)
 		}
 	}
 }

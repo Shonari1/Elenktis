@@ -312,3 +312,96 @@ func TestAdminRateLimitAndMTLSClientCert(t *testing.T) {
 		t.Fatalf("expected 429 after repeated admin auth failures, got %d", rrBlocked.Code)
 	}
 }
+
+func TestManagerRequiresPublisherKeyByDefault(t *testing.T) {
+	_, priv, err := elcrypto.MLDSA65GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := buildSignedTestELRP(t, "/v1/one", priv)
+	b1, err := artifacts.LoadBytes(raw, artifacts.DefaultLoadConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap1, err := BuildSnapshot(context.Background(), 1, b1, SnapshotOptions{AllowPrivateBackend: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default Manager without PublisherPubKey and without AllowUnsignedArtifacts MUST fail closed.
+	mgr := NewManager(snap1, ManagerConfig{
+		SnapshotOptions: SnapshotOptions{AllowPrivateBackend: true},
+	})
+	if _, err := mgr.ActivateBytes(context.Background(), raw, "ops"); err == nil {
+		t.Fatal("expected ActivateBytes to reject when no PublisherPubKey is configured by default")
+	}
+	if _, err := mgr.SetShadow(context.Background(), raw, "ops"); err == nil {
+		t.Fatal("expected SetShadow to reject when no PublisherPubKey is configured by default")
+	}
+}
+
+func TestManagerSignatureVerificationNegatives(t *testing.T) {
+	trustedPub, trustedPriv, err := elcrypto.MLDSA65GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, unknownPriv, err := elcrypto.MLDSA65GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	trustedRaw := buildSignedTestELRP(t, "/v1/one", trustedPriv)
+	b1, err := artifacts.LoadBytes(trustedRaw, artifacts.DefaultLoadConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap1, err := BuildSnapshot(context.Background(), 1, b1, SnapshotOptions{AllowPrivateBackend: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) RequireSignature=true without PublisherPubKey MUST fail even if AllowUnsignedArtifacts=true
+	// and the artifact carries arbitrary non-empty signature bytes.
+	fakeSigRaw := buildSignedTestELRP(t, "/v1/fake", nil)
+	fakeSig := []byte("arbitrary-nonempty-unverified-signature")
+	fakeSigRaw = fakeSigRaw[:len(fakeSigRaw)-4]
+	fakeSigRaw = binary.BigEndian.AppendUint32(fakeSigRaw, uint32(len(fakeSig)))
+	fakeSigRaw = append(fakeSigRaw, fakeSig...)
+
+	mgrReqNoKey := NewManager(snap1, ManagerConfig{
+		LoadConfig:             artifacts.LoadConfig{RequireSignature: true},
+		AllowUnsignedArtifacts: true,
+		SnapshotOptions:        SnapshotOptions{AllowPrivateBackend: true},
+	})
+	if _, err := mgrReqNoKey.ActivateBytes(context.Background(), fakeSigRaw, "ops"); err == nil {
+		t.Fatal("expected RequireSignature without PublisherPubKey to reject arbitrary signature")
+	}
+	if _, err := mgrReqNoKey.SetShadow(context.Background(), fakeSigRaw, "ops"); err == nil {
+		t.Fatal("expected SetShadow to reject RequireSignature without PublisherPubKey")
+	}
+
+	// (b) Bundle signed by unknown keypair rejected.
+	mgrTrusted := NewManager(snap1, ManagerConfig{
+		PublisherPubKey: trustedPub,
+		SnapshotOptions: SnapshotOptions{AllowPrivateBackend: true},
+	})
+	unknownRaw := buildSignedTestELRP(t, "/v1/unknown", unknownPriv)
+	if _, err := mgrTrusted.ActivateBytes(context.Background(), unknownRaw, "ops"); err == nil {
+		t.Fatal("expected bundle signed by unknown publisher key to be rejected")
+	}
+
+	// (c) Corrupted signature bytes rejected.
+	corruptRaw := append([]byte(nil), trustedRaw...)
+	corruptRaw[len(corruptRaw)-1] ^= 0xff
+	if _, err := mgrTrusted.ActivateBytes(context.Background(), corruptRaw, "ops"); err == nil {
+		t.Fatal("expected bundle with corrupted signature bytes to be rejected")
+	}
+
+	// (d) Invalid PublisherPubKey length rejected.
+	mgrBadKey := NewManager(snap1, ManagerConfig{
+		PublisherPubKey: []byte("too-short"),
+		SnapshotOptions: SnapshotOptions{AllowPrivateBackend: true},
+	})
+	if _, err := mgrBadKey.ActivateBytes(context.Background(), trustedRaw, "ops"); err == nil {
+		t.Fatal("expected invalid publisher public key length to be rejected")
+	}
+}

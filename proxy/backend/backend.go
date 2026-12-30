@@ -15,20 +15,22 @@ import (
 
 // Destination holds a validated, statically pinned backend endpoint configuration.
 type Destination struct {
-	Spec              blueprint.BackendSpec
-	Scheme            string
-	Host              string
-	Port              string
-	HostPort          string
-	AllowLoopback     bool
-	AllowPrivateInDev bool
-	ConnectTimeout    time.Duration
-	RequestTimeout    time.Duration
-	MaxConnections    int
+	Spec                 blueprint.BackendSpec
+	Scheme               string
+	Host                 string
+	Port                 string
+	HostPort             string
+	AllowLoopback        bool
+	AllowInsecureHTTP    bool
+	AllowPrivateNetworks bool
+	ConnectTimeout       time.Duration
+	RequestTimeout       time.Duration
+	MaxConnections       int
 }
 
 // ResolveDestination validates a compiled BackendSpec and derives its pinned egress endpoint.
-func ResolveDestination(b blueprint.BackendSpec, allowPrivateInDev bool) (*Destination, error) {
+// allowPrivateNetworks independently controls private/internal IP dialing and is never implied by InsecureAllowHTTP.
+func ResolveDestination(b blueprint.BackendSpec, allowPrivateNetworks bool) (*Destination, error) {
 	u, err := url.Parse(b.Origin)
 	if err != nil {
 		return nil, fmt.Errorf("backend %q invalid origin: %w", b.Name, err)
@@ -68,16 +70,17 @@ func ResolveDestination(b blueprint.BackendSpec, allowPrivateInDev bool) (*Desti
 		maxConns = 128
 	}
 	return &Destination{
-		Spec:              b,
-		Scheme:            u.Scheme,
-		Host:              host,
-		Port:              port,
-		HostPort:          net.JoinHostPort(host, port),
-		AllowLoopback:     loopback,
-		AllowPrivateInDev: allowPrivateInDev,
-		ConnectTimeout:    connTO,
-		RequestTimeout:    reqTO,
-		MaxConnections:    maxConns,
+		Spec:                 b,
+		Scheme:               u.Scheme,
+		Host:                 host,
+		Port:                 port,
+		HostPort:             net.JoinHostPort(host, port),
+		AllowLoopback:        loopback,
+		AllowInsecureHTTP:    b.InsecureAllowHTTP,
+		AllowPrivateNetworks: allowPrivateNetworks,
+		ConnectTimeout:       connTO,
+		RequestTimeout:       reqTO,
+		MaxConnections:       maxConns,
 	}, nil
 }
 
@@ -111,9 +114,10 @@ func SafeDialPinned(ctx context.Context, netw, addr string, dest *Destination) (
 	if err != nil || !strings.EqualFold(h, dest.Host) || p != dest.Port {
 		return nil, errors.New(errors.CodeForbidden, errors.StatusUnauthorized, "egress target mismatch against static backend policy")
 	}
-	allowPriv := dest.Spec.InsecureAllowHTTP || dest.AllowPrivateInDev || (dest.Scheme == "http" && dest.AllowLoopback)
+	// Plaintext HTTP permission (AllowInsecureHTTP) and AllowLoopback must never grant private-network SSRF access.
 	netCfg := network.Config{
-		AllowPrivateIPs: allowPriv,
+		AllowPrivateIPs: dest.AllowPrivateNetworks,
+		AllowLoopback:   dest.AllowLoopback,
 		DialTimeout:     dest.ConnectTimeout,
 		RequestTimeout:  dest.RequestTimeout,
 		MaxLookupAddrs:  16,

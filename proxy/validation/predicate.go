@@ -2,6 +2,8 @@ package validation
 
 import (
 	"fmt"
+	"math"
+	"reflect"
 	"strings"
 
 	"elenktis/proxy/blueprint"
@@ -20,6 +22,9 @@ func EvalPredicate(n *blueprint.PredicateNode, env map[string]any) (any, error) 
 		case "int", "duration":
 			return n.Int, nil
 		case "uint", "size":
+			if n.UInt > math.MaxInt64 {
+				return nil, fmt.Errorf("uint/size literal %d overflows int64", n.UInt)
+			}
 			return int64(n.UInt), nil
 		case "float":
 			return n.Float, nil
@@ -205,22 +210,48 @@ func valsEqual(a, b any) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	if ai, ok := a.(int64); ok {
-		if bi, ok := b.(int64); ok {
-			return ai == bi
+	switch av := a.(type) {
+	case int64:
+		bv, ok := b.(int64)
+		return ok && av == bv
+	case float64:
+		bv, ok := b.(float64)
+		return ok && av == bv
+	case string:
+		bv, ok := b.(string)
+		return ok && av == bv
+	case bool:
+		bv, ok := b.(bool)
+		return ok && av == bv
+	case []any:
+		bv, ok := b.([]any)
+		if !ok || len(av) != len(bv) {
+			return false
 		}
-	}
-	if as, ok := a.(string); ok {
-		if bs, ok := b.(string); ok {
-			return as == bs
+		for i := range av {
+			if !valsEqual(av[i], bv[i]) {
+				return false
+			}
 		}
-	}
-	if ab, ok := a.(bool); ok {
-		if bb, ok := b.(bool); ok {
-			return ab == bb
+		return true
+	case map[string]any:
+		bv, ok := b.(map[string]any)
+		if !ok || len(av) != len(bv) {
+			return false
 		}
+		for k, v := range av {
+			bvItem, exists := bv[k]
+			if !exists || !valsEqual(v, bvItem) {
+				return false
+			}
+		}
+		return true
+	default:
+		if !reflect.TypeOf(a).Comparable() || !reflect.TypeOf(b).Comparable() {
+			return false
+		}
+		return reflect.TypeOf(a) == reflect.TypeOf(b) && a == b
 	}
-	return a == b
 }
 
 func compareNumsOrStrs(op string, a, b any) (bool, error) {
@@ -267,14 +298,33 @@ func arithValues(op string, a, b any) (any, error) {
 	}
 	switch op {
 	case "+":
+		if (bi > 0 && ai > math.MaxInt64-bi) || (bi < 0 && ai < math.MinInt64-bi) {
+			return nil, fmt.Errorf("integer addition overflow")
+		}
 		return ai + bi, nil
 	case "-":
+		if (bi < 0 && ai > math.MaxInt64+bi) || (bi > 0 && ai < math.MinInt64+bi) {
+			return nil, fmt.Errorf("integer subtraction overflow")
+		}
 		return ai - bi, nil
 	case "*":
-		return ai * bi, nil
+		if ai != 0 && bi != 0 {
+			if (ai == -1 && bi == math.MinInt64) || (bi == -1 && ai == math.MinInt64) {
+				return nil, fmt.Errorf("integer multiplication overflow")
+			}
+			prod := ai * bi
+			if prod/bi != ai {
+				return nil, fmt.Errorf("integer multiplication overflow")
+			}
+			return prod, nil
+		}
+		return int64(0), nil
 	case "/":
 		if bi == 0 {
 			return nil, fmt.Errorf("division by zero")
+		}
+		if ai == math.MinInt64 && bi == -1 {
+			return nil, fmt.Errorf("integer division overflow")
 		}
 		return ai / bi, nil
 	case "%":

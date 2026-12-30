@@ -5,6 +5,7 @@ package httputil
 import (
 	"crypto/sha512"
 	"crypto/subtle"
+	"crypto/tls"
 	"net/http"
 	"strings"
 	"sync"
@@ -16,27 +17,39 @@ var (
 	sharedClient     *http.Client
 )
 
-// DefaultPooledClient returns a process-wide pooled HTTP client with bounded timeouts.
+// DefaultPooledClient returns a process-wide pooled HTTP client with bounded timeouts,
+// TLS 1.3 minimum, and redirects disabled.
 func DefaultPooledClient() *http.Client {
 	sharedClientOnce.Do(func() {
 		sharedClient = &http.Client{
 			Timeout: 2 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 			Transport: &http.Transport{
 				MaxIdleConns:        128,
 				MaxIdleConnsPerHost: 64,
 				IdleConnTimeout:     60 * time.Second,
+				TLSClientConfig: &tls.Config{
+					MinVersion: tls.VersionTLS13,
+				},
 			},
 		}
 	})
 	return sharedClient
 }
 
-// ExtractBearerToken parses an RFC 6750 Authorization: Bearer <token> header strictly.
+// ExtractBearerToken parses an RFC 6750 Authorization: Bearer <token> header strictly,
+// rejecting duplicate Authorization headers.
 func ExtractBearerToken(r *http.Request) (string, bool) {
 	if r == nil {
 		return "", false
 	}
-	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	vals := r.Header.Values("Authorization")
+	if len(vals) != 1 {
+		return "", false
+	}
+	auth := strings.TrimSpace(vals[0])
 	if len(auth) < 8 || !strings.EqualFold(auth[:7], "Bearer ") {
 		return "", false
 	}

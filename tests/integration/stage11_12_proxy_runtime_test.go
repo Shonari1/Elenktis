@@ -122,7 +122,7 @@ pub proxy Edge {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "proxy", "run", runFile, "--dev-http", "--allow-private-backends", "--listen", addr)
+	cmd := exec.CommandContext(ctx, bin, "proxy", "run", runFile, "--dev-http", "--allow-unsigned", "--allow-private-backends", "--listen", addr)
 	var stdoutBuf, stderrBuf bytes.Buffer
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf

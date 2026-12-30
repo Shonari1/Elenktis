@@ -1,10 +1,12 @@
 package response
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	stderrors "errors"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
@@ -75,6 +77,9 @@ func ReadAndSanitize(resp *http.Response, maxBytes uint64, authenticated bool) (
 
 	if maxBytes == 0 {
 		maxBytes = 262144
+	}
+	if maxBytes > uint64(math.MaxInt64-1) {
+		maxBytes = uint64(math.MaxInt64 - 1)
 	}
 	if resp.ContentLength > int64(maxBytes) {
 		return nil, errors.New(errors.CodeBadUpstream, errors.StatusBadUpstream, "upstream response exceeds size limit")
@@ -214,7 +219,7 @@ func WriteStreamingWithPolicy(ctx context.Context, w http.ResponseWriter, status
 				}
 			} else {
 				pending = append(pending, buf[:n]...)
-				if nl := strings.LastIndexByte(string(pending), '\n'); nl >= 0 {
+				if nl := bytes.LastIndexByte(pending, '\n'); nl >= 0 {
 					if wErr := emit(pending[:nl+1]); wErr != nil {
 						return total, wErr
 					}

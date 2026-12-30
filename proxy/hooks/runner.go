@@ -40,6 +40,11 @@ func NewRunner(bundle *artifacts.VerifiedBundle, spec blueprint.ProxySpec, opts 
 	if len(opts) > 0 {
 		opt = opts[0]
 	}
+	for stage, failOpen := range opt.NonSecurityStages {
+		if failOpen && IsSecurityCriticalStage(stage) {
+			return nil, fmt.Errorf("security-critical hook stage %q cannot be configured as fail-open", stage)
+		}
+	}
 
 	cfg := engine.HookSandboxConfig()
 	if opt.LogWriter != nil {
@@ -69,17 +74,9 @@ func NewRunner(bundle *artifacts.VerifiedBundle, spec blueprint.ProxySpec, opts 
 }
 
 func verifyCompiledHookBindings(prog *engine.LoadedProgram, hooks []blueprint.HookBinding) error {
-	if prog == nil || prog.Module == nil {
-		return fmt.Errorf("hook program missing verified module")
-	}
 	for _, h := range hooks {
-		id := int(h.FuncID)
-		if id < 0 || id >= len(prog.Module.Functions) || prog.Module.Functions[id] == nil {
-			return fmt.Errorf("hook %q references missing function ID %d", h.Stage, h.FuncID)
-		}
-		fn := prog.Module.Functions[id]
-		if fn.Async {
-			return fmt.Errorf("hook %q function %q cannot be async", h.Stage, fn.Name)
+		if err := prog.VerifyHookSignature(h.FuncID, h.Stage, h.ExpectsBody); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -213,7 +210,7 @@ func (r *Runner) handleFailure(stage string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if r != nil && r.opts.NonSecurityStages[stage] {
+	if r != nil && !IsSecurityCriticalStage(stage) && r.opts.NonSecurityStages[stage] {
 		return nil
 	}
 	var rtErr *errors.RuntimeError
@@ -339,7 +336,16 @@ func buildValidatedBodyValue(v *validation.ValidatedPayload) memory.Value {
 	return memory.ProxyObjVal("ValidatedBody", fields)
 }
 
+const maxProxyValueDepth = 64
+
 func goToProxyValue(v any) memory.Value {
+	return goToProxyValueDepth(v, 0)
+}
+
+func goToProxyValueDepth(v any, depth int) memory.Value {
+	if depth > maxProxyValueDepth {
+		return memory.NullVal()
+	}
 	switch x := v.(type) {
 	case nil:
 		return memory.NullVal()
@@ -356,13 +362,13 @@ func goToProxyValue(v any) memory.Value {
 	case []any:
 		items := make([]memory.Value, len(x))
 		for i, el := range x {
-			items[i] = goToProxyValue(el)
+			items[i] = goToProxyValueDepth(el, depth+1)
 		}
 		return memory.ListVal(items)
 	case map[string]any:
 		fields := make(map[string]memory.Value, len(x))
 		for k, mv := range x {
-			fields[k] = goToProxyValue(mv)
+			fields[k] = goToProxyValueDepth(mv, depth+1)
 		}
 		return memory.ProxyObjVal("ValidatedBody", fields)
 	default:

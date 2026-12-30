@@ -104,11 +104,13 @@ func newRemoteIntrospectorWithOptions(endpoint, token string, allowPriv bool, ma
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 500 {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			breaker.RecordFailure(now)
 			return nil, errors.New(errors.CodeServiceUnavail, errors.StatusUnavailable, "introspection backend error")
 		}
 		breaker.RecordSuccess()
 		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "token introspection denied")
 		}
 		raw, err := io.ReadAll(io.LimitReader(resp.Body, 32768))
@@ -205,11 +207,13 @@ func (l *httpResourceLoader) LoadResource(ctx context.Context, route *blueprint.
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 500 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		l.breaker.RecordFailure(now)
 		return nil, fmt.Errorf("resource loader returned %d", resp.StatusCode)
 	}
 	l.breaker.RecordSuccess()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("resource loader returned %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32768))
@@ -259,12 +263,16 @@ func buildClusterBackends(opts clusterBackendOpts) (*clusterBackends, error) {
 	out := &clusterBackends{}
 	var rClient *redisclient.Client
 	if strings.TrimSpace(opts.RedisURL) != "" {
-		if u, err := url.Parse(strings.TrimSpace(opts.RedisURL)); err == nil && strings.EqualFold(u.Scheme, "redis") && !opts.DevHTTP {
+		u, err := url.Parse(strings.TrimSpace(opts.RedisURL))
+		if err != nil {
+			return nil, fmt.Errorf("invalid redis URL: %w", err)
+		}
+		if strings.EqualFold(u.Scheme, "redis") && !opts.DevHTTP {
 			return nil, fmt.Errorf("redis:// requires --dev-http; use rediss:// in production")
 		}
 		cli, err := redisclient.New(redisclient.Config{
 			URL:             opts.RedisURL,
-			AllowPrivateIPs: opts.AllowPrivate || opts.DevHTTP,
+			AllowPrivateIPs: opts.AllowPrivate,
 		})
 		if err != nil {
 			return nil, err

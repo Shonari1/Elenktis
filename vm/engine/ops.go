@@ -60,6 +60,7 @@ func (vm *VM) stepExtended(ctx context.Context, cs *frames.CallStack, fr *frames
 			fields[vals[i*2].Str] = vals[i*2+1]
 		}
 		sv := memory.StructVal(typeName, fields)
+		sv.ArenaID = vm.heap.ActiveArenaID()
 		if err := vm.heap.TrackAlloc(1, memory.EstimateValueBytes(sv)); err != nil {
 			return memory.Value{}, false, err
 		}
@@ -82,6 +83,9 @@ func (vm *VM) stepExtended(ctx context.Context, cs *frames.CallStack, fr *frames
 		if !ok {
 			val = memory.NullVal()
 		}
+		if err := vm.heap.CheckValueAlive(val); err != nil {
+			return memory.Value{}, false, err
+		}
 		return memory.Value{}, false, cs.Push(val)
 
 	case bytecode.OpSetField:
@@ -102,6 +106,9 @@ func (vm *VM) stepExtended(ctx context.Context, cs *frames.CallStack, fr *frames
 			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError,
 				fmt.Sprintf("set field %q on non-struct", field))
 		}
+		if memory.MaxArenaID(val) > obj.ArenaID {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "cannot store arena-scoped value into longer-lived struct")
+		}
 		obj.Struct.Fields[field] = val
 		return memory.Value{}, false, nil
 
@@ -113,6 +120,7 @@ func (vm *VM) stepExtended(ctx context.Context, cs *frames.CallStack, fr *frames
 			return memory.Value{}, false, err
 		}
 		ev := memory.EnumVal(name, tag, name, args)
+		ev.ArenaID = vm.heap.ActiveArenaID()
 		if err := vm.heap.TrackAlloc(1, memory.EstimateValueBytes(ev)); err != nil {
 			return memory.Value{}, false, err
 		}
@@ -148,6 +156,7 @@ func (vm *VM) stepExtended(ctx context.Context, cs *frames.CallStack, fr *frames
 		} else {
 			out = memory.ArrayVal(els)
 		}
+		out.ArenaID = vm.heap.ActiveArenaID()
 		if err := vm.heap.TrackAlloc(1, memory.EstimateValueBytes(out)); err != nil {
 			return memory.Value{}, false, err
 		}
@@ -164,6 +173,7 @@ func (vm *VM) stepExtended(ctx context.Context, cs *frames.CallStack, fr *frames
 			entries[i] = memory.MapEntry{Key: raw[i*2], Value: raw[i*2+1]}
 		}
 		mv := memory.MapVal(entries)
+		mv.ArenaID = vm.heap.ActiveArenaID()
 		if err := vm.heap.TrackAlloc(1, memory.EstimateValueBytes(mv)); err != nil {
 			return memory.Value{}, false, err
 		}
@@ -182,6 +192,9 @@ func (vm *VM) stepExtended(ctx context.Context, cs *frames.CallStack, fr *frames
 		if err != nil {
 			return memory.Value{}, false, err
 		}
+		if err := vm.heap.CheckValueAlive(v); err != nil {
+			return memory.Value{}, false, err
+		}
 		return memory.Value{}, false, cs.Push(v)
 
 	case bytecode.OpIndexSet:
@@ -196,6 +209,9 @@ func (vm *VM) stepExtended(ctx context.Context, cs *frames.CallStack, fr *frames
 		col, err := cs.Pop()
 		if err != nil {
 			return memory.Value{}, false, err
+		}
+		if memory.MaxArenaID(val) > col.ArenaID {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "cannot store arena-scoped value into longer-lived collection")
 		}
 		return memory.Value{}, false, indexSet(col, idx, val)
 
@@ -237,6 +253,9 @@ func (vm *VM) stepExtended(ctx context.Context, cs *frames.CallStack, fr *frames
 		}
 		if thunk.Kind != memory.ValClosure || thunk.Closure == nil {
 			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "spawn expects async task or closure")
+		}
+		if memory.MaxArenaID(thunk) != 0 {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "cannot spawn closure capturing arena-scoped value")
 		}
 		tid, spErr := vm.sched.Spawn(ctx, func(cctx context.Context) (memory.Value, error) {
 			childCS := frames.NewCallStack(vm.meter)
@@ -282,6 +301,9 @@ func (vm *VM) stepExtended(ctx context.Context, cs *frames.CallStack, fr *frames
 		ch, err := cs.Pop()
 		if err != nil {
 			return memory.Value{}, false, err
+		}
+		if memory.MaxArenaID(val) != 0 {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "cannot send arena-scoped value through channel")
 		}
 		if sErr := vm.sched.ChanSend(ctx, ch.HandleID, val); sErr != nil {
 			return memory.Value{}, false, cs.Push(memory.ErrVal(memory.ErrorVal("ChannelClosed", sErr.Error())))

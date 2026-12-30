@@ -68,4 +68,23 @@ func TestBackendPinningBlocksArbitraryHostAndMetadataIP(t *testing.T) {
 		t.Fatalf("expected loopback dial to succeed, got %v", err)
 	}
 	_ = conn.(*net.TCPConn).Close()
+
+	// InsecureAllowHTTP=true MUST NOT enable private-network SSRF dialing when AllowPrivateNetworks=false.
+	httpPrivSpec := blueprint.BackendSpec{
+		Name:              "PlaintextMeta",
+		Origin:            "http://169.254.169.254",
+		TLS:               "disabled",
+		InsecureAllowHTTP: true,
+		ConnectTimeoutNs:  1_000_000_000,
+	}
+	httpPrivDest, err := ResolveDestination(httpPrivSpec, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !httpPrivDest.AllowInsecureHTTP || httpPrivDest.AllowPrivateNetworks {
+		t.Fatalf("expected AllowInsecureHTTP=true and AllowPrivateNetworks=false independently, got %+v", httpPrivDest)
+	}
+	if _, err := SafeDialPinned(context.Background(), "tcp", "169.254.169.254:80", httpPrivDest); err == nil || !strings.Contains(err.Error(), "ELEN_PROXY_FORBIDDEN") {
+		t.Fatalf("expected InsecureAllowHTTP=true NOT to bypass private-IP SSRF block, got %v", err)
+	}
 }

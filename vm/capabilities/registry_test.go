@@ -24,6 +24,20 @@ func TestDefaultDenyAndPanicIsolation(t *testing.T) {
 	if _, err := reg.Invoke(context.Background(), pol, "core.logging.info", nil); err != nil {
 		t.Fatalf("expected core.logging.info allowed, got %v", err)
 	}
+	for _, denied := range []string{
+		"net.http.get",
+		"network.http.get",
+		"fs.read",
+		"core.math.boom",
+		"core.concurrency.channel",
+		"core.testing.assert",
+		"core.future_priv",
+		"proxy.future_priv",
+	} {
+		if pol.Permitted(denied) {
+			t.Fatalf("expected HookSandboxPolicy to deny %q", denied)
+		}
+	}
 	if _, err := reg.Invoke(context.Background(), pol, "net.http.get", nil); err == nil {
 		t.Fatalf("expected default-deny on net.http.get")
 	}
@@ -35,6 +49,11 @@ func TestDefaultDenyAndPanicIsolation(t *testing.T) {
 		t.Fatalf("expected VerifyModuleCapabilities to reject disallowed import")
 	}
 
+	// Unlisted core.* capability must be denied until explicitly allowlisted.
+	if _, err := reg.Invoke(context.Background(), pol, "core.math.boom", nil); err == nil {
+		t.Fatalf("expected HookSandboxPolicy to deny unlisted core.math.boom")
+	}
+	pol.Allow("core.math.boom")
 	if _, err := reg.Invoke(context.Background(), pol, "core.math.boom", nil); err == nil {
 		t.Fatalf("expected recovered panic error from core.math.boom")
 	}

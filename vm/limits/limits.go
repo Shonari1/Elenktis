@@ -4,6 +4,7 @@ package limits
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -97,14 +98,26 @@ func (m *Meter) Quotas() Quotas {
 	return m.quotas
 }
 
-// ConsumeFuel deducts n instructions from remaining fuel or returns a resource-limit error.
+// ConsumeFuel deducts n instructions from remaining fuel using saturating arithmetic
+// so large or repeated charges cannot wrap uint64 back below MaxFuel.
 func (m *Meter) ConsumeFuel(n uint64) error {
-	used := m.fuelUsed.Add(n)
-	if used > m.quotas.MaxFuel {
-		return errors.New(errors.CodeVMResourceLimit, http.StatusServiceUnavailable,
-			fmt.Sprintf("VM fuel quota exceeded (%d > %d)", used, m.quotas.MaxFuel))
+	for {
+		cur := m.fuelUsed.Load()
+		var next uint64
+		if n > math.MaxUint64-cur {
+			next = math.MaxUint64
+		} else {
+			next = cur + n
+		}
+		if next > m.quotas.MaxFuel {
+			m.fuelUsed.CompareAndSwap(cur, next)
+			return errors.New(errors.CodeVMResourceLimit, http.StatusServiceUnavailable,
+				fmt.Sprintf("VM fuel quota exceeded (%d > %d)", next, m.quotas.MaxFuel))
+		}
+		if m.fuelUsed.CompareAndSwap(cur, next) {
+			return nil
+		}
 	}
-	return nil
 }
 
 // FuelUsed returns total consumed VM instructions.

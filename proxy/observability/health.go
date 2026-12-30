@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -68,14 +69,23 @@ func (r *Recorder) CheckReadiness(ctx context.Context) (ReadinessReport, bool) {
 
 	if len(names) > 0 {
 		sort.Strings(names)
+		results := make([]bool, len(names))
+		var wg sync.WaitGroup
+		wg.Add(len(names))
+		for i, name := range names {
+			go func(idx int, fn ProbeFunc) {
+				defer wg.Done()
+				pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				err := fn(pctx)
+				cancel()
+				results[idx] = err == nil
+			}(i, probes[name])
+		}
+		wg.Wait()
 		rep.Dependencies = make(map[string]bool, len(names))
-		for _, name := range names {
-			pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			err := probes[name](pctx)
-			cancel()
-			healthy := err == nil
-			rep.Dependencies[name] = healthy
-			if !healthy {
+		for i, name := range names {
+			rep.Dependencies[name] = results[i]
+			if !results[i] {
 				ok = false
 			}
 		}

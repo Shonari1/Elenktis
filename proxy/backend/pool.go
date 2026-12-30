@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -127,7 +128,9 @@ func (p *Pool) Select(seed uint64) *PoolOrigin {
 		cands = anyHealthy
 	}
 	if len(cands) == 0 {
-		return p.Origins[0]
+		// All origins unhealthy: distribute probes/fallback across all origins rather than hot-spotting index 0.
+		idx := p.rr.Add(1) - 1
+		return p.Origins[idx%uint64(len(p.Origins))]
 	}
 	switch p.Config.Strategy {
 	case "least_connections":
@@ -179,11 +182,16 @@ func (o *PoolOrigin) recordLatency(lat time.Duration) {
 	if o == nil || lat <= 0 {
 		return
 	}
-	prev := o.ewmaNs.Load()
-	if prev == 0 {
-		o.ewmaNs.Store(lat.Nanoseconds())
-	} else {
-		o.ewmaNs.Store((prev*7 + lat.Nanoseconds()*3) / 10)
+	ns := lat.Nanoseconds()
+	for {
+		prev := o.ewmaNs.Load()
+		next := ns
+		if prev != 0 {
+			next = (prev*7 + ns*3) / 10
+		}
+		if o.ewmaNs.CompareAndSwap(prev, next) {
+			return
+		}
 	}
 }
 
@@ -200,9 +208,42 @@ func (p *Pool) StartProbes(ctx context.Context, client *http.Client) {
 		return
 	}
 	timeout := time.Duration(p.Config.HealthTimeoutNs)
+	probeClients := make([]*http.Client, len(p.Origins))
+	if client == nil {
+		for i, o := range p.Origins {
+			if o.HealthPath == "" {
+				continue
+			}
+			tlsCfg := network.NewTLSConfig()
+			tlsCfg.SetServerName(o.Dest.Host)
+			dest := o.Dest
+			probeClients[i] = &http.Client{
+				Timeout: timeout,
+				Transport: &http.Transport{
+					DialContext: func(dctx context.Context, netw, addr string) (net.Conn, error) {
+						return SafeDialPinned(dctx, netw, addr, dest)
+					},
+					TLSClientConfig:     tlsCfg.GoTLSConfig(),
+					MaxIdleConnsPerHost: 2,
+					IdleConnTimeout:     60 * time.Second,
+				},
+				CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+		}
+	}
+
 	ticker := time.NewTicker(time.Duration(p.Config.HealthIntervalNs))
 	go func() {
 		defer ticker.Stop()
+		defer func() {
+			for _, c := range probeClients {
+				if c != nil {
+					c.CloseIdleConnections()
+				}
+			}
+		}()
 		for {
 			select {
 			case <-ctx.Done():
@@ -210,41 +251,32 @@ func (p *Pool) StartProbes(ctx context.Context, client *http.Client) {
 			case <-p.stopCh:
 				return
 			case <-ticker.C:
-				for _, o := range p.Origins {
+				for i, o := range p.Origins {
 					if o.HealthPath == "" {
 						continue
 					}
 					cli := client
 					if cli == nil {
-						tlsCfg := network.NewTLSConfig()
-						tlsCfg.SetServerName(o.Dest.Host)
-						dest := o.Dest
-						cli = &http.Client{
-							Timeout: timeout,
-							Transport: &http.Transport{
-								DialContext: func(dctx context.Context, netw, addr string) (net.Conn, error) {
-									return SafeDialPinned(dctx, netw, addr, dest)
-								},
-								TLSClientConfig: tlsCfg.GoTLSConfig(),
-							},
-							CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-								return http.ErrUseLastResponse
-							},
-						}
+						cli = probeClients[i]
 					}
 					probeURL := BuildUpstreamURL(o.Dest, o.HealthPath, "")
-					req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+					pctx, cancel := context.WithTimeout(ctx, timeout)
+					req, err := http.NewRequestWithContext(pctx, http.MethodGet, probeURL, nil)
 					if err != nil {
+						cancel()
 						o.SetHealthy(false)
 						continue
 					}
 					start := time.Now()
 					resp, err := cli.Do(req)
 					if err != nil {
+						cancel()
 						o.SetHealthy(false)
 						continue
 					}
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 					_ = resp.Body.Close()
+					cancel()
 					o.SetHealthy(resp.StatusCode >= 200 && resp.StatusCode < 400)
 					o.recordLatency(time.Since(start))
 				}

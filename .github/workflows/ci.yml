@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   verify-go:
     runs-on: ubuntu-latest
@@ -48,10 +51,13 @@ jobs:
           node-version: '24'
 
       - name: Install Node dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-fund
+
+      - name: Audit Node dependencies
+        run: npm audit --audit-level=high
 
       - name: TypeScript type check
         run: npm run lint
 
-      - name: Run Frontman WebCrypto & RFC 9421 tests
-        run: ./node_modules/.bin/tsx --test tests/frontman/frontman.test.ts
+      - name: Run Frontman WebCrypto, determinism & RFC 9421 tests
+        run: node --test tests/frontman/*.test.ts

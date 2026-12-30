@@ -74,7 +74,7 @@ func cmdProxyValidate(args []string, stdout, stderr io.Writer, jsonMode bool) in
 	if dec.Header.Kind != artifact.KindELRP {
 		return emitCLIError(stderr, jsonMode, "proxy validate", "ELEN-PRX-0005", "target contains no proxy or backend declarations (.elrp required)")
 	}
-	bundle, err := artifacts.LoadBytes(raw, artifacts.DefaultLoadConfig())
+	bundle, err := artifacts.LoadBytes(raw, artifacts.DevLoadConfig())
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy validate", "ELEN-PRX-0014", err.Error())
 	}
@@ -144,7 +144,7 @@ func cmdProxyBuild(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	if dec.Header.Kind != artifact.KindELRP {
 		return emitCLIError(stderr, jsonMode, "proxy build", "ELEN-PRX-0005", "target contains no proxy or backend declarations (.elrp required)")
 	}
-	bundle, err := artifacts.LoadBytes(raw, artifacts.DefaultLoadConfig())
+	bundle, err := artifacts.LoadBytes(raw, artifacts.DevLoadConfig())
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy build", "ELEN-PRX-0014", err.Error())
 	}
@@ -230,7 +230,7 @@ func cmdProxyInspect(args []string, stdout, stderr io.Writer, jsonMode bool) int
 	if target == "" {
 		return emitUsageError(stderr, jsonMode, "proxy inspect", "missing required <artifact.elrp> argument")
 	}
-	bundle, err := artifacts.LoadFile(target, artifacts.DefaultLoadConfig())
+	bundle, err := artifacts.LoadFile(target, artifacts.DevLoadConfig())
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy inspect", "ELEN-ART-0002", err.Error())
 	}

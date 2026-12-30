@@ -19,6 +19,18 @@ const (
 	StageAfterResponse         = "after_response"
 )
 
+var securityCriticalStages = map[string]bool{
+	StageAfterAuthentication:   true,
+	StageAfterSchemaValidation: true,
+	StageBeforeForward:         true,
+}
+
+// IsSecurityCriticalStage reports whether stage must always fail closed and may never
+// be opted into fail-open NonSecurityStages handling.
+func IsSecurityCriticalStage(stage string) bool {
+	return securityCriticalStages[stage]
+}
+
 // ExecutionStats records sandboxed hook resource consumption for Stage 12 observability.
 type ExecutionStats struct {
 	Stage       string

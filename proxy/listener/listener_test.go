@@ -57,11 +57,12 @@ func TestListenerEndToEndSecurityPipelineZeroBackendHitsOnReject(t *testing.T) {
 	var mu sync.Mutex
 	var events []AuditEvent
 	srv, err := NewServer(Config{
-		Bundle:              bundle,
-		DevHTTP:             true,
-		AllowPrivateBackend: true,
-		Authenticator:       authentication.New(authentication.Config{Sessions: sessions}),
-		ResourceLoader:      staticResourceLoader{},
+		Bundle:                 bundle,
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
+		Authenticator:          authentication.New(authentication.Config{Sessions: sessions}),
+		ResourceLoader:         staticResourceLoader{},
 		AuditLogger: func(ev AuditEvent) {
 			mu.Lock()
 			events = append(events, ev)
@@ -167,10 +168,54 @@ func TestListenerTLSStartAndGracefulShutdown(t *testing.T) {
 	certSrv := httptest.NewTLSServer(http.NewServeMux())
 	defer certSrv.Close()
 
-	srv, err := NewServer(Config{
+	// Production server (DevHTTP=false) without PublisherPubKey and without AllowUnsignedArtifacts must fail closed.
+	if _, err := NewServer(Config{
 		Bundle:              bundle,
 		ListenAddr:          "127.0.0.1:0",
 		AllowPrivateBackend: true,
+		TLSConfig:           &tls.Config{Certificates: certSrv.TLS.Certificates},
+	}); err == nil {
+		t.Fatal("expected production NewServer to reject missing PublisherPubKey")
+	}
+
+	// Plaintext DevHTTP alone must NOT disable artifact publisher verification.
+	if _, err := NewServer(Config{
+		Bundle:              bundle,
+		ListenAddr:          "127.0.0.1:0",
+		DevHTTP:             true,
+		AllowPrivateBackend: true,
+	}); err == nil {
+		t.Fatal("expected DevHTTP without PublisherPubKey or AllowUnsignedArtifacts to fail closed")
+	}
+
+	// Plaintext DevHTTP on non-loopback address must be rejected unless AllowInsecurePublicHTTP=true.
+	if _, err := NewServer(Config{
+		Bundle:                 bundle,
+		ListenAddr:             "0.0.0.0:8080",
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
+	}); err == nil {
+		t.Fatal("expected DevHTTP plaintext on 0.0.0.0 to be rejected")
+	}
+
+	// Non-loopback admin listener without TLS must be rejected even in DevHTTP mode.
+	if _, err := NewServer(Config{
+		Bundle:                 bundle,
+		ListenAddr:             "127.0.0.1:0",
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
+		AdminListenAddr:        "0.0.0.0:9090",
+	}); err == nil {
+		t.Fatal("expected non-loopback admin listener without TLS to be rejected even in DevHTTP")
+	}
+
+	srv, err := NewServer(Config{
+		Bundle:                 bundle,
+		ListenAddr:             "127.0.0.1:0",
+		AllowPrivateBackend:    true,
+		AllowUnsignedArtifacts: true,
 		TLSConfig: &tls.Config{
 			Certificates: certSrv.TLS.Certificates,
 		},
@@ -282,9 +327,10 @@ func TestBuildForwardQueryAndSSEPassthrough(t *testing.T) {
 	bundle.Registry = reg
 
 	srv, err := NewServer(Config{
-		Bundle:              bundle,
-		DevHTTP:             true,
-		AllowPrivateBackend: true,
+		Bundle:                 bundle,
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
 	})
 	if err != nil {
 		t.Fatal(err)

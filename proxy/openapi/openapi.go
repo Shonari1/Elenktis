@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"elenktis/proxy/blueprint"
 )
@@ -182,9 +183,13 @@ func ImportOpenAPIToElen(raw []byte, proxyName, backendName string) (string, err
 	}
 	if proxyName == "" {
 		proxyName = sanitizeIdent(parsed.Info.Title, "ImportedProxy")
+	} else {
+		proxyName = sanitizeIdent(proxyName, "ImportedProxy")
 	}
 	if backendName == "" {
 		backendName = "Upstream"
+	} else {
+		backendName = sanitizeIdent(backendName, "Upstream")
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "module %s\n\n", strings.ToLower(proxyName))
@@ -331,10 +336,12 @@ func sanitizeIdent(raw, fallback string) string {
 		return fallback
 	}
 	for i, p := range parts {
-		parts[i] = strings.ToUpper(p[:1]) + p[1:]
+		r, size := utf8.DecodeRuneInString(p)
+		parts[i] = string(unicode.ToUpper(r)) + p[size:]
 	}
 	out := strings.Join(parts, "")
-	if unicode.IsDigit(rune(out[0])) {
+	first, _ := utf8.DecodeRuneInString(out)
+	if unicode.IsDigit(first) {
 		out = "R" + out
 	}
 	return out

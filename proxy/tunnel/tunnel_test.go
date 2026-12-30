@@ -50,6 +50,18 @@ func TestMeshSessionRoundTripAndReplay(t *testing.T) {
 	if _, err := rx.Open(frame); err == nil {
 		t.Fatalf("expected anti-replay rejection")
 	}
+	// Bidirectional frame at the same seq=1 must succeed with distinct directional key.
+	reply := rx.Seal([]byte("reply-pq-mesh"))
+	if bytes.Equal(reply[:12], frame[:12]) {
+		// Same epoch/seq header is expected, but decrypting with wrong direction key must fail.
+		if _, err := rx.Open(reply); err == nil {
+			t.Fatalf("expected self-reflection with wrong directional key to fail")
+		}
+	}
+	replyPlain, err := tx.Open(reply)
+	if err != nil || !bytes.Equal(replyPlain, []byte("reply-pq-mesh")) {
+		t.Fatalf("bidirectional Open failed: %v", err)
+	}
 	shared2, _, _ := elcrypto.MLKEM768Encapsulate(ek)
 	if err := tx.Rotate(2, shared2); err != nil {
 		t.Fatalf("Rotate: %v", err)
@@ -64,7 +76,13 @@ func TestEdgeHubChallengeAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MLDSA65GenerateKey: %v", err)
 	}
+	srvPub, srvPriv, err := elcrypto.MLDSA65GenerateKey()
+	if err != nil {
+		t.Fatalf("MLDSA65GenerateKey server: %v", err)
+	}
 	hub := NewEdgeHub(map[string][]byte{"conn-1": pub})
+	hub.SetAllowedBackends(map[string][]string{"conn-1": {"orders"}})
+	hub.SetServerSigningKey(srvPriv)
 	defer hub.Close()
 	// 1. Raw challenge signature (unbound to connector_id/backend) must be rejected.
 	cBad1, cBad2 := net.Pipe()
@@ -90,7 +108,31 @@ func TestEdgeHubChallengeAuth(t *testing.T) {
 		t.Fatalf("expected unbound raw challenge signature rejected, got %+v", snaps)
 	}
 
-	// 2. Signature bound to connector_id and backend via connectorAuthTranscript must register.
+	// 2. Valid signature for unauthorized backend must be rejected.
+	cUn1, cUn2 := net.Pipe()
+	unDone := make(chan struct{})
+	go func() {
+		hub.handleConnector(cUn1)
+		close(unDone)
+	}()
+	var unCh [32]byte
+	if _, err := cUn2.Read(unCh[:]); err != nil {
+		t.Fatalf("read unauth challenge: %v", err)
+	}
+	unSig, err := elcrypto.MLDSA65Sign(priv, connectorAuthTranscript(unCh, "conn-1", "admin-db"))
+	if err != nil {
+		t.Fatalf("sign unauth: %v", err)
+	}
+	unReq, _ := json.Marshal(RegistrationHello{ConnectorID: "conn-1", Backend: "admin-db", Signature: unSig})
+	_ = cUn2.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	_, _ = cUn2.Write(unReq)
+	_ = cUn2.Close()
+	<-unDone
+	if snaps := hub.Snapshot(); len(snaps) != 0 {
+		t.Fatalf("expected unauthorized backend rejected, got %+v", snaps)
+	}
+
+	// 3. Signature bound to connector_id and authorized backend via connectorAuthTranscript must register.
 	c1, c2 := net.Pipe()
 	defer c2.Close()
 
@@ -119,6 +161,17 @@ func TestEdgeHubChallengeAuth(t *testing.T) {
 	_ = c2.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	if _, err := c2.Write(reqBytes); err != nil {
 		t.Fatalf("write hello: %v", err)
+	}
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var ack RegistrationAck
+	if err := json.NewDecoder(c2).Decode(&ack); err != nil {
+		t.Fatalf("read ack: %v", err)
+	}
+	if !ack.Accepted || ack.ConnectorID != "conn-1" || ack.Backend != "orders" {
+		t.Fatalf("unexpected ack: %+v", ack)
+	}
+	if !elcrypto.MLDSA65Verify(srvPub, connectorAckTranscript(ch, "conn-1", "orders"), ack.Signature) {
+		t.Fatalf("invalid server ack signature")
 	}
 	<-done
 	snaps := hub.Snapshot()

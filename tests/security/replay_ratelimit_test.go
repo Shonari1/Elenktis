@@ -96,11 +96,12 @@ pub proxy Edge {
 	})
 
 	srv, err := listener.NewServer(listener.Config{
-		Bundle:              bundle,
-		DevHTTP:             true,
-		AllowPrivateBackend: true,
-		Authenticator:       authentication.New(authentication.Config{Sessions: sessions}),
-		ReplayStore:         &replay.DistributedStore{Backend: failingReplayBackend{}},
+		Bundle:                 bundle,
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
+		Authenticator:          authentication.New(authentication.Config{Sessions: sessions}),
+		ReplayStore:            &replay.DistributedStore{Backend: failingReplayBackend{}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -166,9 +167,10 @@ pub proxy Edge {
 `
 	bundle := compileProxyELRP(t, src)
 	srv, err := listener.NewServer(listener.Config{
-		Bundle:              bundle,
-		DevHTTP:             true,
-		AllowPrivateBackend: true,
+		Bundle:                 bundle,
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
 	})
 	if err != nil {
 		t.Fatal(err)

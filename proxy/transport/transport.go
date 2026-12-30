@@ -55,6 +55,7 @@ type poolEntry struct {
 	client       *http.Client
 	streamClient *http.Client
 	breaker      *circuitBreaker
+	retryBudget  *retryBudget
 }
 
 // PoolStats reports live upstream pool concurrency and capacity.
@@ -240,7 +241,7 @@ func classifyTransportErr(err error) error {
 }
 
 func (p *Pool) getOrCreate(dest *backend.Destination) *poolEntry {
-	key := dest.Spec.Module + "." + dest.Spec.Name
+	key := dest.Spec.Module + "." + dest.Spec.Name + "|" + dest.Scheme + "://" + dest.HostPort
 	p.mu.RLock()
 	if e, ok := p.clients[key]; ok {
 		p.mu.RUnlock()
@@ -285,6 +286,7 @@ func (p *Pool) getOrCreate(dest *backend.Destination) *poolEntry {
 		client:       &http.Client{Transport: tr, Timeout: dest.RequestTimeout, CheckRedirect: noRedirects},
 		streamClient: &http.Client{Transport: tr, CheckRedirect: noRedirects},
 		breaker:      newCircuitBreaker(p.cfg.CircuitBreakerFailures, p.cfg.CircuitBreakerCooldown),
+		retryBudget:  &retryBudget{},
 	}
 	p.clients[key] = e
 	return e

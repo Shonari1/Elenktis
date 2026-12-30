@@ -60,11 +60,14 @@ func cmdCA(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 		if *subject == "" {
 			return emitUsageError(stderr, jsonMode, "ca issue", "--subject is required")
 		}
-		certPEM, err := os.ReadFile(*caCert)
+		if *ttl <= 0 {
+			return emitUsageError(stderr, jsonMode, "ca issue", "--ttl must be positive")
+		}
+		certPEM, err := readBoundedRegularFile(*caCert, 1<<20)
 		if err != nil {
 			return emitCLIError(stderr, jsonMode, "ca issue", "ELEN-CLI-0303", fmt.Sprintf("read --ca-cert %q: %v", *caCert, err))
 		}
-		keyPEM, err := os.ReadFile(*caKey)
+		keyPEM, err := readBoundedRegularFile(*caKey, 1<<20)
 		if err != nil {
 			return emitCLIError(stderr, jsonMode, "ca issue", "ELEN-CLI-0303", fmt.Sprintf("read --ca-key %q: %v", *caKey, err))
 		}

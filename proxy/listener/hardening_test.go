@@ -109,11 +109,12 @@ func TestIdempotency5xxReleasedAndCORSStripped(t *testing.T) {
 
 	store := idempotency.NewMemoryStore(16, nil)
 	srv, err := NewServer(Config{
-		Bundle:              bundle,
-		ListenAddr:          "127.0.0.1:0",
-		DevHTTP:             true,
-		AllowPrivateBackend: true,
-		IdempotencyStore:    store,
+		Bundle:                 bundle,
+		ListenAddr:             "127.0.0.1:0",
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
+		IdempotencyStore:       store,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -196,10 +197,11 @@ func TestBlueprintRejectsSmallHeaderLimitForSignedRoute(t *testing.T) {
 func TestEvalShadowDetectsSchemaMismatch(t *testing.T) {
 	bundle := buildTestBundle(t, "http://127.0.0.1:9", "disabled", "none")
 	srv, err := NewServer(Config{
-		Bundle:              bundle,
-		ListenAddr:          "127.0.0.1:0",
-		DevHTTP:             true,
-		AllowPrivateBackend: true,
+		Bundle:                 bundle,
+		ListenAddr:             "127.0.0.1:0",
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)

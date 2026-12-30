@@ -58,7 +58,7 @@ func reconstructModule(bcVer uint16, kind ArtifactKind, secs map[SectionKind][]b
 func decodeTypes(data []byte, maxStr int) ([]bytecode.TypeEntry, error) {
 	r := &byteReader{data: data, maxStrLen: maxStr}
 	n, err := r.readU32()
-	if err != nil || int(n) > r.rem() {
+	if err != nil || uint64(n) > uint64(r.rem()) {
 		return nil, artErr("ELEN-ART-0002", "invalid type table")
 	}
 	out := make([]bytecode.TypeEntry, int(n))
@@ -79,7 +79,7 @@ func decodeTypes(data []byte, maxStr int) ([]bytecode.TypeEntry, error) {
 func decodeConstants(data []byte, maxStr int) ([]bytecode.ConstEntry, error) {
 	r := &byteReader{data: data, maxStrLen: maxStr}
 	n, err := r.readU32()
-	if err != nil || int(n) > r.rem() {
+	if err != nil || uint64(n) > uint64(r.rem()) {
 		return nil, artErr("ELEN-ART-0002", "invalid constant pool")
 	}
 	out := make([]bytecode.ConstEntry, int(n))
@@ -121,7 +121,7 @@ func decodeConstants(data []byte, maxStr int) ([]bytecode.ConstEntry, error) {
 			}
 		case bytecode.ConstBytes:
 			ln, err := r.readU32()
-			if err != nil {
+			if err != nil || uint64(ln) > uint64(r.rem()) {
 				return nil, err
 			}
 			if c.BytesVal, err = r.readBytes(int(ln)); err != nil {
@@ -142,7 +142,7 @@ func decodeConstants(data []byte, maxStr int) ([]bytecode.ConstEntry, error) {
 func decodeGlobals(data []byte, maxStr int) ([]bytecode.GlobalDef, error) {
 	r := &byteReader{data: data, maxStrLen: maxStr}
 	n, err := r.readU32()
-	if err != nil || int(n) > r.rem() {
+	if err != nil || uint64(n) > uint64(r.rem()) {
 		return nil, artErr("ELEN-ART-0002", "invalid globals table")
 	}
 	out := make([]bytecode.GlobalDef, int(n))
@@ -191,7 +191,7 @@ func decodeGlobals(data []byte, maxStr int) ([]bytecode.GlobalDef, error) {
 func decodeCapabilities(data []byte, maxStr int) ([]bytecode.CapImport, error) {
 	r := &byteReader{data: data, maxStrLen: maxStr}
 	n, err := r.readU32()
-	if err != nil || int(n) > r.rem() {
+	if err != nil || uint64(n) > uint64(r.rem()) {
 		return nil, artErr("ELEN-ART-0002", "invalid capabilities table")
 	}
 	out := make([]bytecode.CapImport, int(n))
@@ -220,10 +220,15 @@ func decodeCapabilities(data []byte, maxStr int) ([]bytecode.CapImport, error) {
 func decodeFunctions(fnSec, codeSec, dbgSec []byte, maxStr int) ([]*bytecode.FuncChunk, error) {
 	r := &byteReader{data: fnSec, maxStrLen: maxStr}
 	n, err := r.readU32()
-	if err != nil || int(n) > r.rem() {
+	if err != nil || uint64(n) > uint64(r.rem()) {
 		return nil, artErr("ELEN-ART-0002", "invalid function table")
 	}
 	out := make([]*bytecode.FuncChunk, int(n))
+	// Guard against overlapping span amplification across function headers and debug maps.
+	var totalCodeBytes uint64
+	var totalDebugEntries uint64
+	maxTotalCode := uint64(len(codeSec))
+	maxTotalDebug := uint64(len(dbgSec))
 	for i := range out {
 		id, err := r.readU32()
 		if err != nil {
@@ -276,6 +281,10 @@ func decodeFunctions(fnSec, codeSec, dbgSec []byte, maxStr int) ([]*bytecode.Fun
 		if uint64(codeOff)+uint64(codeLen) > uint64(len(codeSec)) {
 			return nil, artErr("ELEN-ART-0007", "function code span out of bytecode section bounds")
 		}
+		if uint64(codeLen) > maxTotalCode-totalCodeBytes {
+			return nil, artErr("ELEN-ART-0007", "overlapping function code spans exceed bytecode section size")
+		}
+		totalCodeBytes += uint64(codeLen)
 		codeCopy := make([]byte, int(codeLen))
 		copy(codeCopy, codeSec[int(codeOff):int(codeOff)+int(codeLen)])
 
@@ -287,6 +296,10 @@ func decodeFunctions(fnSec, codeSec, dbgSec []byte, maxStr int) ([]*bytecode.Fun
 		if err != nil {
 			return nil, err
 		}
+		if uint64(dbgCnt) > maxTotalDebug-totalDebugEntries {
+			return nil, artErr("ELEN-ART-0007", "overlapping debug map spans exceed debug section size")
+		}
+		totalDebugEntries += uint64(dbgCnt)
 		smap, err := decodeSourceMap(dbgSec, dbgOff, dbgCnt, maxStr)
 		if err != nil {
 			return nil, err
@@ -314,11 +327,11 @@ func decodeSourceMap(dbgSec []byte, off, count uint32, maxStr int) ([]bytecode.L
 	if count == 0 {
 		return nil, nil
 	}
-	if int(off) > len(dbgSec) {
+	if uint64(off) > uint64(len(dbgSec)) {
 		return nil, artErr("ELEN-ART-0007", "debug map offset out of bounds")
 	}
 	r := &byteReader{data: dbgSec[int(off):], maxStrLen: maxStr}
-	if int(count) > r.rem() {
+	if uint64(count) > uint64(r.rem()) {
 		return nil, artErr("ELEN-ART-0002", "debug map count out of bounds")
 	}
 	out := make([]bytecode.LineEntry, int(count))

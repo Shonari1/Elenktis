@@ -70,22 +70,23 @@ func unwrapValue(target memory.Value) (memory.Value, error) {
 func indexGet(col, idx memory.Value) (memory.Value, error) {
 	switch col.Kind {
 	case memory.ValArray, memory.ValList:
-		if col.Items == nil {
+		if col.Items == nil || idx.Kind != memory.ValInt {
 			return memory.Value{}, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "index out of bounds")
 		}
-		i := int(idx.Int)
-		if i < 0 || i >= len(*col.Items) {
+		if idx.Int < 0 || idx.Int >= int64(len(*col.Items)) {
 			return memory.Value{}, errors.New(errors.CodeVMTrap, http.StatusInternalServerError,
-				fmt.Sprintf("index %d out of bounds (len=%d)", i, len(*col.Items)))
+				fmt.Sprintf("index %d out of bounds (len=%d)", idx.Int, len(*col.Items)))
 		}
-		return (*col.Items)[i], nil
+		return (*col.Items)[int(idx.Int)], nil
 	case memory.ValBytes:
-		i := int(idx.Int)
-		if i < 0 || i >= len(col.Bytes) {
-			return memory.Value{}, errors.New(errors.CodeVMTrap, http.StatusInternalServerError,
-				fmt.Sprintf("bytes index %d out of bounds", i))
+		if idx.Kind != memory.ValInt {
+			return memory.Value{}, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "bytes index must be Int")
 		}
-		return memory.IntVal(int64(col.Bytes[i])), nil
+		if idx.Int < 0 || idx.Int >= int64(len(col.Bytes)) {
+			return memory.Value{}, errors.New(errors.CodeVMTrap, http.StatusInternalServerError,
+				fmt.Sprintf("bytes index %d out of bounds", idx.Int))
+		}
+		return memory.IntVal(int64(col.Bytes[int(idx.Int)])), nil
 	case memory.ValMap:
 		if col.MapItems != nil {
 			for _, en := range *col.MapItems {
@@ -102,15 +103,14 @@ func indexGet(col, idx memory.Value) (memory.Value, error) {
 func indexSet(col, idx, val memory.Value) error {
 	switch col.Kind {
 	case memory.ValArray, memory.ValList:
-		if col.Items == nil {
+		if col.Items == nil || idx.Kind != memory.ValInt {
 			return errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "index out of bounds")
 		}
-		i := int(idx.Int)
-		if i < 0 || i >= len(*col.Items) {
+		if idx.Int < 0 || idx.Int >= int64(len(*col.Items)) {
 			return errors.New(errors.CodeVMTrap, http.StatusInternalServerError,
-				fmt.Sprintf("index %d out of bounds (len=%d)", i, len(*col.Items)))
+				fmt.Sprintf("index %d out of bounds (len=%d)", idx.Int, len(*col.Items)))
 		}
-		(*col.Items)[i] = val
+		(*col.Items)[int(idx.Int)] = val
 		return nil
 	case memory.ValMap:
 		if col.MapItems == nil {

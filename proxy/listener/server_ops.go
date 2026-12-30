@@ -25,7 +25,7 @@ func (s *Server) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !s.cfg.DevHTTP && s.cfg.TLSConfig != nil {
+	if s.cfg.TLSConfig != nil {
 		ln = tls.NewListener(ln, hardenTLSWithCA(s.cfg.TLSConfig, s.cfg.CA))
 	}
 

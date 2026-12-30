@@ -37,7 +37,6 @@ func NewPolicy() *Policy {
 func StandardPolicy() *Policy {
 	p := NewPolicy()
 	for _, prefix := range []string{
-		"core",
 		"core.logging",
 		"core.result",
 		"core.collections",
@@ -67,23 +66,65 @@ func StandardPolicy() *Policy {
 	return p
 }
 
-// HookSandboxPolicy returns the strict restricted capability set allowed for proxy hooks.
+// HookSandboxPolicy returns the strict, explicit exact-name capability allowlist for proxy hooks.
+// No namespace prefixes are granted so newly registered capabilities under core.* or proxy.*
+// cannot become implicitly accessible to hooks.
 func HookSandboxPolicy() *Policy {
 	p := NewPolicy()
-	for _, prefix := range []string{
-		"core",
-		"core.logging",
-		"core.result",
-		"core.collections",
-		"core.string",
-		"core.bytes",
-		"core.math",
-		"core.time",
-		"core.uuid",
-		"core.encoding",
-		"proxy",
+	for _, exact := range []string{
+		"core.logging.debug",
+		"core.logging.info",
+		"core.logging.warn",
+		"core.logging.error",
+		"core.result.ok",
+		"core.result.err",
+		"core.result.error",
+		"core.collections.set_new",
+		"core.collections.ordered_set_new",
+		"core.collections.set_from",
+		"core.collections.ordered_set_from",
+		"core.collections.map_new",
+		"core.collections.ordered_map_new",
+		"core.string.len",
+		"core.string.length",
+		"core.string.rune_count",
+		"core.string.contains",
+		"core.string.starts_with",
+		"core.string.ends_with",
+		"core.string.trim",
+		"core.string.to_upper",
+		"core.string.to_lower",
+		"core.string.split",
+		"core.string.substring",
+		"core.string.chars",
+		"core.string.format",
+		"core.string.validate_utf8",
+		"core.bytes.len",
+		"core.bytes.length",
+		"core.bytes.to_string",
+		"core.bytes.slice",
+		"core.bytes.concat",
+		"core.math.abs",
+		"core.math.min",
+		"core.math.max",
+		"core.math.clamp",
+		"core.time.now",
+		"core.time.from_millis",
+		"core.time.from_seconds",
+		"core.time.duration_millis",
+		"core.time.parse_rfc3339",
+		"core.uuid.new_v4",
+		"core.uuid.parse",
+		"core.encoding.hex_encode",
+		"core.encoding.hex_decode",
+		"core.encoding.base64_encode",
+		"core.encoding.base64_decode",
+		"core.encoding.json_encode",
+		"core.encoding.json_decode",
+		"proxy.allow",
+		"proxy.deny",
 	} {
-		p.AllowModule(prefix)
+		p.Allow(exact)
 	}
 	return p
 }

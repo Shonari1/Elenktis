@@ -9,22 +9,22 @@ import (
 
 type absState struct {
 	stack      []bytecode.TypeTag
+	stackFn    []int
+	stackArena []int
 	init       []bool
-	arenaDepth int
+	localArena []int
+	arenaStack []uint16
 	lockDepth  int
 }
 
 func (s absState) clone() absState {
-	st := make([]bytecode.TypeTag, len(s.stack))
-	copy(st, s.stack)
-	in := make([]bool, len(s.init))
-	copy(in, s.init)
-	return absState{
-		stack:      st,
-		init:       in,
-		arenaDepth: s.arenaDepth,
-		lockDepth:  s.lockDepth,
-	}
+	st := append([]bytecode.TypeTag(nil), s.stack...)
+	sf := append([]int(nil), s.stackFn...)
+	sa := append([]int(nil), s.stackArena...)
+	in := append([]bool(nil), s.init...)
+	la := append([]int(nil), s.localArena...)
+	as := append([]uint16(nil), s.arenaStack...)
+	return absState{stack: st, stackFn: sf, stackArena: sa, init: in, localArena: la, arenaStack: as, lockDepth: s.lockDepth}
 }
 
 func verifyFunctionCode(mod *bytecode.Module, fn *bytecode.FuncChunk, cfg Config, bag *source.DiagnosticBag) {
@@ -60,77 +60,13 @@ func verifyFunctionCode(mod *bytecode.Module, fn *bytecode.FuncChunk, cfg Config
 	runDataflow(mod, fn, insts, bag)
 }
 
-func verifyOperandsStatic(mod *bytecode.Module, fn *bytecode.FuncChunk, inst bytecode.DecodedInst, validPC map[int]bytecode.DecodedInst, bag *source.DiagnosticBag) {
-	checkConst := func(idx uint32, needString bool) {
-		if int(idx) >= len(mod.Constants) {
-			bag.Add(verDiag("ELEN-VER-0010", fmt.Sprintf("pc %d constant index %d out of bounds", inst.PC, idx), fn.Name))
-			return
-		}
-		if needString && mod.Constants[idx].Kind != bytecode.ConstString {
-			bag.Add(verDiag("ELEN-VER-0010", fmt.Sprintf("pc %d constant #%d must be string", inst.PC, idx), fn.Name))
-		}
-	}
-	checkLocal := func(idx uint32) {
-		if int(idx) >= len(fn.LocalTypes) {
-			bag.Add(verDiag("ELEN-VER-0011", fmt.Sprintf("pc %d local index %d out of bounds", inst.PC, idx), fn.Name))
-		}
-	}
-
-	switch inst.Op {
-	case bytecode.OpLoadConst:
-		checkConst(inst.Operands[0], false)
-	case bytecode.OpGetField, bytecode.OpSetField, bytecode.OpTestVariant, bytecode.OpMethodCall, bytecode.OpNewStruct, bytecode.OpNewEnum, bytecode.OpTrap:
-		checkConst(inst.Operands[0], true)
-	case bytecode.OpLoadLocal, bytecode.OpStoreLocal, bytecode.OpMoveLocal, bytecode.OpCopyLocal,
-		bytecode.OpBorrowShared, bytecode.OpBorrowMut, bytecode.OpDropLocal,
-		bytecode.OpArenaEnter, bytecode.OpArenaExit, bytecode.OpArenaPromote:
-		checkLocal(inst.Operands[0])
-	case bytecode.OpLoadGlobal, bytecode.OpStoreGlobal:
-		if int(inst.Operands[0]) >= len(mod.Globals) {
-			bag.Add(verDiag("ELEN-VER-0012", fmt.Sprintf("pc %d global index %d out of bounds", inst.PC, inst.Operands[0]), fn.Name))
-		}
-	case bytecode.OpCall:
-		fid := int(inst.Operands[0])
-		if fid < 0 || fid >= len(mod.Functions) {
-			bag.Add(verDiag("ELEN-VER-0013", fmt.Sprintf("pc %d call target %d out of bounds", inst.PC, fid), fn.Name))
-		} else {
-			callee := mod.Functions[fid]
-			expectedArgs := len(callee.ParamTypes) - int(callee.CaptureCount)
-			if int(inst.Operands[1]) != expectedArgs {
-				bag.Add(verDiag("ELEN-VER-0013", fmt.Sprintf("pc %d call argc %d does not match callee %q arity %d",
-					inst.PC, inst.Operands[1], callee.Name, expectedArgs), fn.Name))
-			}
-		}
-	case bytecode.OpMakeClosure:
-		fid := int(inst.Operands[0])
-		if fid < 0 || fid >= len(mod.Functions) {
-			bag.Add(verDiag("ELEN-VER-0013", fmt.Sprintf("pc %d closure func %d out of bounds", inst.PC, fid), fn.Name))
-		} else if uint16(inst.Operands[1]) != mod.Functions[fid].CaptureCount {
-			bag.Add(verDiag("ELEN-VER-0013", fmt.Sprintf("pc %d closure capture count %d mismatch", inst.PC, inst.Operands[1]), fn.Name))
-		}
-	case bytecode.OpDeferPush:
-		if int(inst.Operands[0]) >= len(mod.Functions) {
-			bag.Add(verDiag("ELEN-VER-0013", fmt.Sprintf("pc %d defer func %d out of bounds", inst.PC, inst.Operands[0]), fn.Name))
-		}
-	case bytecode.OpHostCall:
-		if int(inst.Operands[0]) >= len(mod.Capabilities) {
-			bag.Add(verDiag("ELEN-VER-0014", fmt.Sprintf("pc %d capability index %d out of bounds", inst.PC, inst.Operands[0]), fn.Name))
-		}
-	case bytecode.OpJump, bytecode.OpJumpIfFalse, bytecode.OpJumpIfTrue:
-		target := int(inst.Operands[0])
-		if _, ok := validPC[target]; !ok {
-			bag.Add(verDiag("ELEN-VER-0015", fmt.Sprintf("pc %d jump target %d is not a valid instruction boundary", inst.PC, target), fn.Name))
-		}
-	}
-}
-
 func runDataflow(mod *bytecode.Module, fn *bytecode.FuncChunk, insts map[int]bytecode.DecodedInst, bag *source.DiagnosticBag) {
 	states := make(map[int]absState)
 	initMap := make([]bool, len(fn.LocalTypes))
 	for i := 0; i < len(fn.ParamTypes) && i < len(initMap); i++ {
 		initMap[i] = true
 	}
-	states[0] = absState{init: initMap}
+	states[0] = absState{init: initMap, localArena: make([]int, len(fn.LocalTypes))}
 	queue := []int{0}
 	inQueue := map[int]bool{0: true}
 
@@ -149,7 +85,7 @@ func runDataflow(mod *bytecode.Module, fn *bytecode.FuncChunk, insts map[int]byt
 				targetPC, len(prev.stack), len(next.stack)), fn.Name))
 			return
 		}
-		if prev.arenaDepth != next.arenaDepth || prev.lockDepth != next.lockDepth {
+		if !arenaStacksEqual(prev.arenaStack, next.arenaStack) || prev.lockDepth != next.lockDepth {
 			bag.Add(verDiag("ELEN-VER-0018", fmt.Sprintf("arena/lock depth mismatch at pc %d", targetPC), fn.Name))
 			return
 		}
@@ -169,9 +105,19 @@ func runDataflow(mod *bytecode.Module, fn *bytecode.FuncChunk, insts map[int]byt
 				return
 			}
 		}
+		for i := range prev.stackArena {
+			if i < len(next.stackArena) && next.stackArena[i] > prev.stackArena[i] {
+				prev.stackArena[i] = next.stackArena[i]
+				changed = true
+			}
+		}
 		for i := range prev.init {
 			if prev.init[i] && !next.init[i] {
 				prev.init[i] = false
+				changed = true
+			}
+			if i < len(prev.localArena) && i < len(next.localArena) && next.localArena[i] > prev.localArena[i] {
+				prev.localArena[i] = next.localArena[i]
 				changed = true
 			}
 		}
@@ -212,16 +158,31 @@ func stepInstruction(mod *bytecode.Module, fn *bytecode.FuncChunk, inst bytecode
 	popped := make([]bytecode.TypeTag, popCount)
 	copy(popped, st.stack[len(st.stack)-popCount:])
 	st.stack = st.stack[:len(st.stack)-popCount]
+	var poppedFn []int
+	if len(st.stackFn) >= popCount {
+		poppedFn = append([]int(nil), st.stackFn[len(st.stackFn)-popCount:]...)
+		st.stackFn = st.stackFn[:len(st.stackFn)-popCount]
+	}
 
-	push := func(tag bytecode.TypeTag) bool {
+	var poppedArena []int
+	if len(st.stackArena) >= popCount {
+		poppedArena = append([]int(nil), st.stackArena[len(st.stackArena)-popCount:]...)
+		st.stackArena = st.stackArena[:len(st.stackArena)-popCount]
+	}
+
+	pushFull := func(tag bytecode.TypeTag, fid, arenaLvl int) bool {
 		if len(st.stack)+1 > int(fn.MaxStack) {
 			bag.Add(verDiag("ELEN-VER-0020", fmt.Sprintf("stack overflow at pc %d (%s): limit %d",
 				inst.PC, inst.Spec.Name, fn.MaxStack), fn.Name))
 			return false
 		}
 		st.stack = append(st.stack, tag)
+		st.stackFn = append(st.stackFn, fid)
+		st.stackArena = append(st.stackArena, arenaLvl)
 		return true
 	}
+	pushArena := func(tag bytecode.TypeTag, arenaLvl int) bool { return pushFull(tag, -1, arenaLvl) }
+	push := func(tag bytecode.TypeTag) bool { return pushFull(tag, -1, 0) }
 
 	nextPC := inst.PC + inst.Size
 	switch inst.Op {
@@ -241,7 +202,7 @@ func stepInstruction(mod *bytecode.Module, fn *bytecode.FuncChunk, inst bytecode
 			bag.Add(verDiag("ELEN-VER-0021", fmt.Sprintf("pc %d reads uninitialized local #%d", inst.PC, lid), fn.Name))
 			return nil, false
 		}
-		push(fn.LocalTypes[lid])
+		pushArena(fn.LocalTypes[lid], st.localArena[lid])
 	case bytecode.OpMoveLocal:
 		lid := inst.Operands[0]
 		if !st.init[lid] {
@@ -249,21 +210,21 @@ func stepInstruction(mod *bytecode.Module, fn *bytecode.FuncChunk, inst bytecode
 			return nil, false
 		}
 		st.init[lid] = false
-		push(fn.LocalTypes[lid])
+		pushArena(fn.LocalTypes[lid], st.localArena[lid])
 	case bytecode.OpBorrowShared:
 		lid := inst.Operands[0]
 		if !st.init[lid] {
 			bag.Add(verDiag("ELEN-VER-0021", fmt.Sprintf("pc %d borrows uninitialized local #%d", inst.PC, lid), fn.Name))
 			return nil, false
 		}
-		push(bytecode.TypeRef)
+		pushArena(bytecode.TypeRef, maxInt(st.localArena[lid], len(st.arenaStack)))
 	case bytecode.OpBorrowMut:
 		lid := inst.Operands[0]
 		if !st.init[lid] {
 			bag.Add(verDiag("ELEN-VER-0021", fmt.Sprintf("pc %d borrows mutably uninitialized local #%d", inst.PC, lid), fn.Name))
 			return nil, false
 		}
-		push(bytecode.TypeMutRef)
+		pushArena(bytecode.TypeMutRef, maxInt(st.localArena[lid], len(st.arenaStack)))
 	case bytecode.OpStoreLocal:
 		lid := inst.Operands[0]
 		if !compatibleType(popped[0], fn.LocalTypes[lid]) {
@@ -272,8 +233,10 @@ func stepInstruction(mod *bytecode.Module, fn *bytecode.FuncChunk, inst bytecode
 			return nil, false
 		}
 		st.init[lid] = true
+		st.localArena[lid] = maxIntSlice(poppedArena)
 	case bytecode.OpDropLocal:
 		st.init[inst.Operands[0]] = false
+		st.localArena[inst.Operands[0]] = 0
 	case bytecode.OpLoadGlobal:
 		push(mod.Globals[inst.Operands[0]].Type)
 	case bytecode.OpStoreGlobal:
@@ -282,9 +245,13 @@ func stepInstruction(mod *bytecode.Module, fn *bytecode.FuncChunk, inst bytecode
 			bag.Add(verDiag("ELEN-VER-0022", fmt.Sprintf("pc %d store global #%d type mismatch", inst.PC, gid), fn.Name))
 			return nil, false
 		}
+		if !rejectArenaEscape(fn, inst, maxIntSlice(poppedArena), "global store", bag) {
+			return nil, false
+		}
 	case bytecode.OpDup:
-		push(popped[0])
-		push(popped[0])
+		aLvl := maxIntSlice(poppedArena)
+		pushArena(popped[0], aLvl)
+		pushArena(popped[0], aLvl)
 	case bytecode.OpAdd, bytecode.OpSub, bytecode.OpMul, bytecode.OpDiv, bytecode.OpMod, bytecode.OpNeg:
 		res := popped[0]
 		if len(popped) == 2 && popped[0] == bytecode.TypeAny {
@@ -306,27 +273,45 @@ func stepInstruction(mod *bytecode.Module, fn *bytecode.FuncChunk, inst bytecode
 		} else {
 			push(callee.ReturnType)
 		}
-	case bytecode.OpCallClosure, bytecode.OpMethodCall, bytecode.OpHostCall, bytecode.OpGetField, bytecode.OpIndexGet, bytecode.OpDeref, bytecode.OpUnwrap:
+	case bytecode.OpCallClosure:
+		fid := -1
+		if len(poppedFn) > 0 {
+			fid = poppedFn[0]
+		}
+		retType, ok := verifyClosureCall(mod, fn, inst, popped, fid, bag)
+		if !ok {
+			return nil, false
+		}
+		push(retType)
+	case bytecode.OpMethodCall, bytecode.OpHostCall, bytecode.OpGetField, bytecode.OpIndexGet, bytecode.OpDeref, bytecode.OpUnwrap:
 		push(bytecode.TypeAny)
 	case bytecode.OpMakeClosure:
-		push(bytecode.TypeClosure)
+		pushFull(bytecode.TypeClosure, int(inst.Operands[0]), maxInt(len(st.arenaStack), maxIntSlice(poppedArena)))
 	case bytecode.OpNewStruct:
-		push(bytecode.TypeStruct)
+		pushArena(bytecode.TypeStruct, maxInt(len(st.arenaStack), maxIntSlice(poppedArena)))
 	case bytecode.OpNewEnum:
-		push(bytecode.TypeEnum)
+		pushArena(bytecode.TypeEnum, maxInt(len(st.arenaStack), maxIntSlice(poppedArena)))
 	case bytecode.OpNewArray:
-		push(bytecode.TypeArray)
+		pushArena(bytecode.TypeArray, maxInt(len(st.arenaStack), maxIntSlice(poppedArena)))
 	case bytecode.OpNewList:
-		push(bytecode.TypeList)
+		pushArena(bytecode.TypeList, maxInt(len(st.arenaStack), maxIntSlice(poppedArena)))
 	case bytecode.OpNewMap:
-		push(bytecode.TypeMap)
+		pushArena(bytecode.TypeMap, maxInt(len(st.arenaStack), maxIntSlice(poppedArena)))
 	case bytecode.OpLen:
 		push(bytecode.TypeInt)
 	case bytecode.OpMakeSome, bytecode.OpMakeNone, bytecode.OpChanRecv:
-		push(bytecode.TypeOption)
-	case bytecode.OpMakeOk, bytecode.OpMakeErr, bytecode.OpChanSend:
+		pushArena(bytecode.TypeOption, maxIntSlice(poppedArena))
+	case bytecode.OpMakeOk, bytecode.OpMakeErr:
+		pushArena(bytecode.TypeResult, maxIntSlice(poppedArena))
+	case bytecode.OpChanSend:
+		if !rejectArenaEscape(fn, inst, maxIntSlice(poppedArena), "channel send", bag) {
+			return nil, false
+		}
 		push(bytecode.TypeResult)
 	case bytecode.OpSpawn:
+		if !rejectArenaEscape(fn, inst, maxIntSlice(poppedArena), "task spawn", bag) {
+			return nil, false
+		}
 		push(bytecode.TypeTask)
 	case bytecode.OpAwait:
 		if !fn.Async {
@@ -349,24 +334,27 @@ func stepInstruction(mod *bytecode.Module, fn *bytecode.FuncChunk, inst bytecode
 		}
 		st.lockDepth--
 	case bytecode.OpArenaEnter:
-		st.arenaDepth++
+		st.arenaStack = append(st.arenaStack, uint16(inst.Operands[0]))
 	case bytecode.OpArenaExit:
-		if st.arenaDepth == 0 {
-			bag.Add(verDiag("ELEN-VER-0018", fmt.Sprintf("pc %d unbalanced arena_exit", inst.PC), fn.Name))
+		if !checkArenaExit(fn, inst, st, bag) {
 			return nil, false
 		}
-		st.arenaDepth--
 	case bytecode.OpArenaPromote:
-		push(popped[0])
+		outerLvl, ok := checkArenaPromote(fn, inst, st, popped, bag)
+		if !ok {
+			return nil, false
+		}
+		pushArena(popped[0], outerLvl)
 	case bytecode.OpReturn:
 		if !compatibleType(popped[0], fn.ReturnType) {
-			bag.Add(verDiag("ELEN-VER-0024", fmt.Sprintf("pc %d return type %s incompatible with %s",
-				inst.PC, popped[0], fn.ReturnType), fn.Name))
+			bag.Add(verDiag("ELEN-VER-0024", fmt.Sprintf("pc %d return type %s incompatible with %s", inst.PC, popped[0], fn.ReturnType), fn.Name))
 			return nil, false
 		}
-		if st.arenaDepth != 0 || st.lockDepth != 0 {
-			bag.Add(verDiag("ELEN-VER-0024", fmt.Sprintf("pc %d return with active arena (%d) or lock (%d)",
-				inst.PC, st.arenaDepth, st.lockDepth), fn.Name))
+		if len(st.arenaStack) != 0 || st.lockDepth != 0 {
+			bag.Add(verDiag("ELEN-VER-0024", fmt.Sprintf("pc %d return with active arena (%d) or lock (%d)", inst.PC, len(st.arenaStack), st.lockDepth), fn.Name))
+			return nil, false
+		}
+		if !rejectArenaEscape(fn, inst, maxIntSlice(poppedArena), "return", bag) {
 			return nil, false
 		}
 		return nil, true
@@ -375,7 +363,7 @@ func stepInstruction(mod *bytecode.Module, fn *bytecode.FuncChunk, inst bytecode
 			bag.Add(verDiag("ELEN-VER-0024", fmt.Sprintf("pc %d unit return incompatible with %s", inst.PC, fn.ReturnType), fn.Name))
 			return nil, false
 		}
-		if st.arenaDepth != 0 || st.lockDepth != 0 {
+		if len(st.arenaStack) != 0 || st.lockDepth != 0 {
 			bag.Add(verDiag("ELEN-VER-0024", fmt.Sprintf("pc %d unit return with active arena or lock", inst.PC), fn.Name))
 			return nil, false
 		}

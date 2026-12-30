@@ -164,7 +164,16 @@ func (t *ThreatScorer) SetBackend(b ThreatBackend) {
 	if t == nil {
 		return
 	}
+	t.backendMu.Lock()
 	t.backend = b
+	t.backendMu.Unlock()
+}
+
+func (t *ThreatScorer) getBackend() ThreatBackend {
+	t.backendMu.RLock()
+	b := t.backend
+	t.backendMu.RUnlock()
+	return b
 }
 
 // RecordContext records a weighted anomaly signal using the shared backend when configured,
@@ -173,7 +182,8 @@ func (t *ThreatScorer) RecordContext(ctx context.Context, ip, signal string) int
 	if t == nil || !t.policy.Enabled || ip == "" {
 		return 0
 	}
-	if t.backend == nil {
+	b := t.getBackend()
+	if b == nil {
 		return t.Record(ip, signal)
 	}
 	w := SignalWeights[signal]
@@ -181,12 +191,12 @@ func (t *ThreatScorer) RecordContext(ctx context.Context, ip, signal string) int
 		w = 1
 	}
 	now := t.nowFunc()
-	ipScore, err := t.backend.Record(ctx, "ip:"+ip, w, t.policy, now)
+	ipScore, err := b.Record(ctx, "ip:"+ip, w, t.policy, now)
 	if err != nil {
 		return t.Record(ip, signal)
 	}
 	if pref := subnetKey(ip); pref != "" {
-		_, _ = t.backend.Record(ctx, "sub:"+pref, w, t.policy, now)
+		_, _ = b.Record(ctx, "sub:"+pref, w, t.policy, now)
 	}
 	return ipScore
 }
@@ -197,11 +207,12 @@ func (t *ThreatScorer) EvaluateContext(ctx context.Context, ip string) (ThreatAc
 	if t == nil || !t.policy.Enabled || ip == "" {
 		return ThreatAllow, 0
 	}
-	if t.backend == nil {
+	b := t.getBackend()
+	if b == nil {
 		return t.Evaluate(ip)
 	}
 	now := t.nowFunc()
-	s, err := t.backend.Score(ctx, "ip:"+ip, now)
+	s, err := b.Score(ctx, "ip:"+ip, now)
 	if err != nil {
 		return t.Evaluate(ip)
 	}
@@ -209,7 +220,7 @@ func (t *ThreatScorer) EvaluateContext(ctx context.Context, ip string) (ThreatAc
 		return ThreatBlock, 0
 	}
 	if pref := subnetKey(ip); pref != "" {
-		subScore, sErr := t.backend.Score(ctx, "sub:"+pref, now)
+		subScore, sErr := b.Score(ctx, "sub:"+pref, now)
 		if sErr == nil {
 			if subScore < 0 {
 				return ThreatTarpit, time.Duration(t.policy.TarpitDelayNs)

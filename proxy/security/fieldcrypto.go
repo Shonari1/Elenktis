@@ -126,9 +126,11 @@ func (fc *FieldCrypto) Tokenize(value string) (string, error) {
 		return "", err
 	}
 	fc.mu.Lock()
-	if len(fc.vault) < 65536 {
-		fc.vault[tok] = sealed
+	if _, exists := fc.vault[tok]; !exists && len(fc.vault) >= 65536 {
+		fc.mu.Unlock()
+		return "", fmt.Errorf("field crypto token vault saturated")
 	}
+	fc.vault[tok] = sealed
 	fc.mu.Unlock()
 	return tok, nil
 }
@@ -164,47 +166,207 @@ func (fc *FieldCrypto) DetokenizeResponseJSON(body []byte, spec *blueprint.Field
 	return fc.transformJSON(body, nil, nil, spec.DetokenizeResponseFields)
 }
 
-func (fc *FieldCrypto) transformJSON(body []byte, encFields, tokFields, detokFields []string) ([]byte, error) {
-	var obj map[string]any
-	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(body)))
+func decodeStrictJSONValue(data []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(data)))
 	dec.UseNumber()
-	if err := dec.Decode(&obj); err != nil {
-		return body, nil
+	val, err := parseStrictJSONToken(dec)
+	if err != nil {
+		return nil, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err == nil {
+		return nil, fmt.Errorf("unexpected trailing JSON content")
+	}
+	return val, nil
+}
+
+func parseStrictJSONToken(dec *json.Decoder) (any, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		obj := make(map[string]any)
+		for dec.More() {
+			kTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			k, ok := kTok.(string)
+			if !ok {
+				return nil, fmt.Errorf("expected string JSON object key")
+			}
+			if _, dup := obj[k]; dup {
+				return nil, fmt.Errorf("duplicate JSON object key %q rejected", k)
+			}
+			v, err := parseStrictJSONToken(dec)
+			if err != nil {
+				return nil, err
+			}
+			obj[k] = v
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, err
+		}
+		return obj, nil
+	case '[':
+		arr := make([]any, 0)
+		for dec.More() {
+			v, err := parseStrictJSONToken(dec)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, v)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, err
+		}
+		return arr, nil
+	default:
+		return nil, fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+}
+
+func (fc *FieldCrypto) transformJSON(body []byte, encFields, tokFields, detokFields []string) ([]byte, error) {
+	root, err := decodeStrictJSONValue(body)
+	if err != nil {
+		return nil, fmt.Errorf("field crypto rejected invalid JSON payload: %w", err)
 	}
 	changed := false
-	for _, f := range encFields {
-		if v, ok := obj[f]; ok && v != nil {
-			raw, _ := json.Marshal(v)
-			enc, err := fc.EncryptValue(raw)
-			if err != nil {
-				return nil, err
-			}
-			obj[f] = enc
-			changed = true
+	switch node := root.(type) {
+	case map[string]any:
+		c, err := fc.transformObject(node, encFields, tokFields, detokFields)
+		if err != nil {
+			return nil, err
 		}
-	}
-	for _, f := range tokFields {
-		if s, ok := obj[f].(string); ok && s != "" {
-			tok, err := fc.Tokenize(s)
-			if err != nil {
-				return nil, err
-			}
-			obj[f] = tok
-			changed = true
-		}
-	}
-	for _, f := range detokFields {
-		if s, ok := obj[f].(string); ok && strings.HasPrefix(s, tokenPrefix) {
-			if orig, found := fc.Detokenize(s); found {
-				obj[f] = orig
-				changed = true
+		changed = c
+	case []any:
+		for _, elem := range node {
+			if obj, ok := elem.(map[string]any); ok {
+				c, err := fc.transformObject(obj, encFields, tokFields, detokFields)
+				if err != nil {
+					return nil, err
+				}
+				if c {
+					changed = true
+				}
 			}
 		}
+	default:
+		return nil, fmt.Errorf("field crypto requires JSON object or array payload")
 	}
 	if !changed {
 		return body, nil
 	}
-	return json.Marshal(obj)
+	return json.Marshal(root)
+}
+
+func (fc *FieldCrypto) transformObject(obj map[string]any, encFields, tokFields, detokFields []string) (bool, error) {
+	changed := false
+	for _, f := range encFields {
+		c, err := applyNestedField(obj, strings.Split(f, "."), func(v any) (any, bool, error) {
+			if v == nil {
+				return v, false, nil
+			}
+			raw, err := json.Marshal(v)
+			if err != nil {
+				return nil, false, err
+			}
+			enc, err := fc.EncryptValue(raw)
+			if err != nil {
+				return nil, false, err
+			}
+			return enc, true, nil
+		})
+		if err != nil {
+			return false, err
+		}
+		if c {
+			changed = true
+		}
+	}
+	for _, f := range tokFields {
+		c, err := applyNestedField(obj, strings.Split(f, "."), func(v any) (any, bool, error) {
+			s, ok := v.(string)
+			if !ok || s == "" {
+				return v, false, nil
+			}
+			tok, err := fc.Tokenize(s)
+			if err != nil {
+				return nil, false, err
+			}
+			return tok, true, nil
+		})
+		if err != nil {
+			return false, err
+		}
+		if c {
+			changed = true
+		}
+	}
+	for _, f := range detokFields {
+		c, err := applyNestedField(obj, strings.Split(f, "."), func(v any) (any, bool, error) {
+			s, ok := v.(string)
+			if !ok || !strings.HasPrefix(s, tokenPrefix) {
+				return v, false, nil
+			}
+			if orig, found := fc.Detokenize(s); found {
+				return orig, true, nil
+			}
+			return v, false, nil
+		})
+		if err != nil {
+			return false, err
+		}
+		if c {
+			changed = true
+		}
+	}
+	return changed, nil
+}
+
+func applyNestedField(node any, path []string, fn func(any) (any, bool, error)) (bool, error) {
+	if len(path) == 0 || node == nil {
+		return false, nil
+	}
+	switch cur := node.(type) {
+	case map[string]any:
+		val, exists := cur[path[0]]
+		if !exists {
+			return false, nil
+		}
+		if len(path) == 1 {
+			next, ok, err := fn(val)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				cur[path[0]] = next
+				return true, nil
+			}
+			return false, nil
+		}
+		return applyNestedField(val, path[1:], fn)
+	case []any:
+		changed := false
+		for _, elem := range cur {
+			c, err := applyNestedField(elem, path, fn)
+			if err != nil {
+				return false, err
+			}
+			if c {
+				changed = true
+			}
+		}
+		return changed, nil
+	default:
+		return false, nil
+	}
 }
 
 func sealAESGCM(key, plain []byte) ([]byte, error) {

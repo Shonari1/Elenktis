@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -66,12 +67,17 @@ func CheckReservation(existing *Record, fingerprint string) (replay bool, err er
 	return true, nil
 }
 
+// MaxTotalCachedBytes caps total response body bytes held in a local MemoryStore.
+const MaxTotalCachedBytes = 64 << 20
+
 // MemoryStore is a bounded, thread-safe in-memory idempotency store.
 type MemoryStore struct {
-	mu      sync.Mutex
-	max     int
-	entries map[string]Record
-	nowFunc func() time.Time
+	mu       sync.Mutex
+	max      int
+	maxBytes int64
+	curBytes int64
+	entries  map[string]Record
+	nowFunc  func() time.Time
 }
 
 // NewMemoryStore creates a bounded in-memory idempotency store.
@@ -83,10 +89,36 @@ func NewMemoryStore(maxEntries int, nowFunc func() time.Time) *MemoryStore {
 		nowFunc = time.Now
 	}
 	return &MemoryStore{
-		max:     maxEntries,
-		entries: make(map[string]Record),
-		nowFunc: nowFunc,
+		max:      maxEntries,
+		maxBytes: MaxTotalCachedBytes,
+		entries:  make(map[string]Record),
+		nowFunc:  nowFunc,
 	}
+}
+
+func (m *MemoryStore) evictLocked(now time.Time, needBytes int64) bool {
+	for k, v := range m.entries {
+		if now.After(v.ExpiresAt) {
+			m.curBytes -= int64(len(v.Body))
+			delete(m.entries, k)
+		}
+		if len(m.entries) < m.max && (m.maxBytes <= 0 || m.curBytes+needBytes <= m.maxBytes) {
+			return true
+		}
+	}
+	if len(m.entries) >= m.max || (m.maxBytes > 0 && m.curBytes+needBytes > m.maxBytes) {
+		// Evict only completed (non-in-flight) entries to prevent duplicate execution of active mutations.
+		for k, v := range m.entries {
+			if !v.InFlight {
+				m.curBytes -= int64(len(v.Body))
+				delete(m.entries, k)
+				if len(m.entries) < m.max && (m.maxBytes <= 0 || m.curBytes+needBytes <= m.maxBytes) {
+					return true
+				}
+			}
+		}
+	}
+	return len(m.entries) < m.max && (m.maxBytes <= 0 || m.curBytes+needBytes <= m.maxBytes)
 }
 
 func (m *MemoryStore) Reserve(_ context.Context, key, fingerprint string, ttl time.Duration) (*Record, bool, error) {
@@ -100,21 +132,8 @@ func (m *MemoryStore) Reserve(_ context.Context, key, fingerprint string, ttl ti
 		cp := cur
 		return &cp, false, nil
 	}
-	if len(m.entries) >= m.max {
-		for k, v := range m.entries {
-			if now.After(v.ExpiresAt) {
-				delete(m.entries, k)
-			}
-			if len(m.entries) < m.max {
-				break
-			}
-		}
-		if len(m.entries) >= m.max {
-			for k := range m.entries {
-				delete(m.entries, k)
-				break
-			}
-		}
+	if len(m.entries) >= m.max && !m.evictLocked(now, 0) {
+		return nil, false, errors.New(errors.CodeServiceUnavail, http.StatusServiceUnavailable, "idempotency store saturated")
 	}
 	m.entries[key] = Record{
 		Fingerprint: fingerprint,
@@ -134,34 +153,46 @@ func (m *MemoryStore) Complete(_ context.Context, key string, rec Record, ttl ti
 	now := m.nowFunc()
 	rec.InFlight = false
 	rec.ExpiresAt = now.Add(ttl)
+	bodyLen := int64(len(rec.Body))
 	m.mu.Lock()
-	if _, exists := m.entries[key]; !exists && len(m.entries) >= m.max {
-		for k, v := range m.entries {
-			if now.After(v.ExpiresAt) {
-				delete(m.entries, k)
-			}
-			if len(m.entries) < m.max {
-				break
-			}
-		}
-		if len(m.entries) >= m.max {
-			for k := range m.entries {
-				delete(m.entries, k)
-				break
-			}
+	defer m.mu.Unlock()
+	if prev, exists := m.entries[key]; exists {
+		m.curBytes -= int64(len(prev.Body))
+	}
+	if _, exists := m.entries[key]; (!exists && len(m.entries) >= m.max) || (m.maxBytes > 0 && m.curBytes+bodyLen > m.maxBytes) {
+		if !m.evictLocked(now, bodyLen) {
+			delete(m.entries, key)
+			return nil
 		}
 	}
 	m.entries[key] = rec
-	m.mu.Unlock()
+	m.curBytes += bodyLen
 	return nil
 }
 
 func (m *MemoryStore) Release(_ context.Context, key string) error {
 	m.mu.Lock()
-	delete(m.entries, key)
+	if prev, ok := m.entries[key]; ok {
+		m.curBytes -= int64(len(prev.Body))
+		if m.curBytes < 0 {
+			m.curBytes = 0
+		}
+		delete(m.entries, key)
+	}
 	m.mu.Unlock()
 	return nil
 }
+
+const redisCompleteScript = `
+local cur = redis.call('GET', KEYS[1])
+if not cur then return 0 end
+local ok, decoded = pcall(cjson.decode, cur)
+if not ok or not decoded or decoded['fingerprint'] ~= ARGV[1] or decoded['in_flight'] ~= true then
+  return 0
+end
+redis.call('PSETEX', KEYS[1], tonumber(ARGV[3]), ARGV[2])
+return 1
+`
 
 // RedisStore shares idempotency keys across replicas via internal/redisclient.
 type RedisStore struct {
@@ -225,9 +256,21 @@ func (r *RedisStore) Complete(ctx context.Context, key string, rec Record, ttl t
 	if err != nil {
 		return err
 	}
-	return r.Client.SetMillis(ctx, r.fullKey(key), string(raw), ttl)
+	// Atomically complete only if the existing reservation matches this fingerprint and is still in-flight.
+	_, err = r.Client.Eval(ctx, redisCompleteScript, []string{r.fullKey(key)}, rec.Fingerprint, string(raw), strconv.FormatInt(ttl.Milliseconds(), 10))
+	return err
 }
 
 func (r *RedisStore) Release(ctx context.Context, key string) error {
-	return r.Client.Del(ctx, r.fullKey(key))
+	const releaseIfInFlightScript = `
+local cur = redis.call('GET', KEYS[1])
+if not cur then return 0 end
+local ok, decoded = pcall(cjson.decode, cur)
+if ok and decoded and decoded['in_flight'] == true then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`
+	_, err := r.Client.Eval(ctx, releaseIfInFlightScript, []string{r.fullKey(key)})
+	return err
 }

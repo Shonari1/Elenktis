@@ -165,7 +165,10 @@ func (h *HTTPBackend) Allow(ctx context.Context, key string, rpm int64, now time
 		return false, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return false, fmt.Errorf("read remote rate-limit response: %w", err)
+	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return false, nil
 	}
@@ -195,6 +198,7 @@ func (h *HTTPBackend) Ping(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("remote rate-limit service unhealthy (%d)", resp.StatusCode)
@@ -206,13 +210,14 @@ func (h *HTTPBackend) Ping(ctx context.Context) error {
 func NewSharedHTTPHandler(backend Backend, authToken string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		if p, ok := backend.(interface{ Ping(context.Context) error }); ok {
 			if err := p.Ping(r.Context()); err != nil {
-				http.Error(w, `{"status":"unavailable"}`, http.StatusServiceUnavailable)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"status":"unavailable"}`))
 				return
 			}
 		}
-		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 	mux.HandleFunc("/allow", func(w http.ResponseWriter, r *http.Request) {
@@ -225,16 +230,17 @@ func NewSharedHTTPHandler(backend Backend, authToken string) http.Handler {
 		}
 		var req allowRequest
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || req.Key == "" || req.RPM <= 0 {
-			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"bad request"}`))
 			return
 		}
-		now := time.Now()
-		if req.NowUnixNs > 0 {
-			now = time.Unix(0, req.NowUnixNs)
-		}
-		allowed, err := backend.Allow(r.Context(), req.Key, req.RPM, now)
+		// Always use the server's authoritative clock; never trust caller-supplied timestamps.
+		allowed, err := backend.Allow(r.Context(), req.Key, req.RPM, time.Now())
 		if err != nil {
-			http.Error(w, `{"error":"unavailable"}`, http.StatusServiceUnavailable)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"unavailable"}`))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

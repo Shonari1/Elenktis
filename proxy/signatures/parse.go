@@ -67,10 +67,14 @@ func parseSignatureInput(hdr string) (*parsedSigInput, error) {
 	compList := strings.Fields(rest[1:closeIdx])
 	comps := make([]string, 0, len(compList))
 	for _, item := range compList {
-		if len(item) < 2 || item[0] != '"' || item[len(item)-1] != '"' {
+		if len(item) < 3 || item[0] != '"' || item[len(item)-1] != '"' {
 			return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "invalid covered component token")
 		}
-		comps = append(comps, item[1:len(item)-1])
+		comp := item[1 : len(item)-1]
+		if !isValidCoveredComponent(comp) {
+			return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "invalid covered component identifier")
+		}
+		comps = append(comps, comp)
 	}
 
 	trailing := strings.TrimSpace(rest[closeIdx+1:])
@@ -82,6 +86,7 @@ func parseSignatureInput(hdr string) (*parsedSigInput, error) {
 		return nil, err
 	}
 	out := &parsedSigInput{label: label, rawParams: rest, components: comps}
+	seenParams := make(map[string]bool, 5)
 	for _, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -92,6 +97,10 @@ func parseSignatureInput(hdr string) (*parsedSigInput, error) {
 			return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "invalid Signature-Input parameter")
 		}
 		k := strings.TrimSpace(kv[0])
+		if seenParams[k] {
+			return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, fmt.Sprintf("duplicate Signature-Input parameter %q", k))
+		}
+		seenParams[k] = true
 		v, err := unquoteSigParam(strings.TrimSpace(kv[1]))
 		if err != nil {
 			return nil, err
@@ -115,12 +124,37 @@ func parseSignatureInput(hdr string) (*parsedSigInput, error) {
 			out.alg = v
 		case "tag":
 			out.tag = v
+		default:
+			return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, fmt.Sprintf("unsupported Signature-Input parameter %q", k))
 		}
 	}
 	if out.created == 0 || out.expires == 0 || out.keyID == "" || out.alg == "" {
 		return nil, errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "missing required RFC 9421 signature metadata")
 	}
 	return out, nil
+}
+
+func isValidCoveredComponent(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == '@' {
+		switch s {
+		case "@method", "@authority", "@target-uri", "@scheme", "@path", "@query", "@request-target":
+			return true
+		default:
+			return false
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '*' ||
+			c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '+' || c == '^' || c == '`' || c == '|' || c == '~'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func isValidSigLabel(s string) bool {
@@ -231,12 +265,21 @@ func buildSignatureBase(psi *parsedSigInput, in VerifyInput) (string, error) {
 		case "@target-uri":
 			val = in.TargetURI
 		case "content-type":
+			if len(in.Headers.Values("Content-Type")) > 1 {
+				return "", errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, "duplicate content-type header rejected")
+			}
 			val = in.Headers.Get("Content-Type")
 			if val == "" {
 				val = in.ContentType
 			}
 		default:
-			val = in.Headers.Get(c)
+			vals := in.Headers.Values(c)
+			if len(vals) > 1 {
+				return "", errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, fmt.Sprintf("duplicate covered header %q rejected", c))
+			}
+			if len(vals) == 1 {
+				val = vals[0]
+			}
 		}
 		if val == "" {
 			return "", errors.New(errors.CodeSignatureInvalid, errors.StatusAuthOrSigFailure, fmt.Sprintf("missing covered component value for %q", c))

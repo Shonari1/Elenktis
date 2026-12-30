@@ -38,7 +38,7 @@ func cmdProxyDoctor(args []string, stdout, stderr io.Writer, jsonMode bool) int 
 	if target == "" {
 		return emitUsageError(stderr, jsonMode, "proxy doctor", "missing required <artifact.elrp> argument")
 	}
-	bundle, err := artifacts.LoadFile(target, artifacts.DefaultLoadConfig())
+	bundle, err := artifacts.LoadFile(target, artifacts.DevLoadConfig())
 	if err != nil {
 		return emitCLIError(stderr, jsonMode, "proxy doctor", "ELEN-ART-0002", err.Error())
 	}
@@ -158,7 +158,7 @@ func cmdProxyAdminAction(action string, args []string, stdout, stderr io.Writer,
 		if artifactPath == "" {
 			return emitUsageError(stderr, jsonMode, "proxy shadow", "requires --artifact <file.elrp>")
 		}
-		body, err = os.ReadFile(artifactPath)
+		body, err = readBoundedRegularFile(artifactPath, 64<<20)
 		if err != nil {
 			return emitCLIError(stderr, jsonMode, "proxy shadow", "ELEN-CLI-0020", err.Error())
 		}
@@ -167,7 +167,7 @@ func cmdProxyAdminAction(action string, args []string, stdout, stderr io.Writer,
 		if artifactPath == "" {
 			return emitUsageError(stderr, jsonMode, "proxy promote", "requires --artifact <file.elrp>")
 		}
-		body, err = os.ReadFile(artifactPath)
+		body, err = readBoundedRegularFile(artifactPath, 64<<20)
 		if err != nil {
 			return emitCLIError(stderr, jsonMode, "proxy promote", "ELEN-CLI-0020", err.Error())
 		}

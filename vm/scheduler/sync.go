@@ -30,7 +30,19 @@ func (s *Scheduler) NewChannel(capacity int) (uint64, error) {
 	s.mu.Lock()
 	s.channels[id] = ch
 	s.mu.Unlock()
-	_, _ = s.resources.Register("channel", ch.Close)
+	_, err = s.resources.Register("channel", func() error {
+		s.mu.Lock()
+		delete(s.channels, id)
+		s.mu.Unlock()
+		return ch.Close()
+	})
+	if err != nil {
+		s.mu.Lock()
+		delete(s.channels, id)
+		s.mu.Unlock()
+		_ = ch.Close()
+		return 0, err
+	}
 	return id, nil
 }
 
@@ -86,7 +98,8 @@ func (s *Scheduler) ChanTryRecv(id uint64) (memory.Value, bool, bool, error) {
 	return mv, true, true, nil
 }
 
-// ChanClose marks channel id closed idempotently.
+// ChanClose marks channel id closed idempotently while keeping it readable until drained.
+// The channel handle is removed from the registry when the scheduler releases resources.
 func (s *Scheduler) ChanClose(id uint64) error {
 	ch, err := s.lookupChannel(id)
 	if err != nil {
@@ -179,13 +192,19 @@ func (s *Scheduler) TryLockMutex(id uint64) (memory.Value, bool, error) {
 
 // UnlockMutex releases mutex id cleanly.
 func (s *Scheduler) UnlockMutex(id uint64) error {
-	s.mu.Lock()
-	m, ok := s.mutexes[id]
-	s.mu.Unlock()
-	if ok {
-		m.Unlock()
+	m, err := s.lookupMutex(id)
+	if err != nil {
+		return err
 	}
+	m.Unlock()
 	return nil
+}
+
+// DropMutex removes a mutex handle from the scheduler map.
+func (s *Scheduler) DropMutex(id uint64) {
+	s.mu.Lock()
+	delete(s.mutexes, id)
+	s.mu.Unlock()
 }
 
 // SetMutex updates mutex id's protected value cleanly.
@@ -233,12 +252,11 @@ func (s *Scheduler) RLockRw(ctx context.Context, id uint64) (memory.Value, error
 
 // RUnlockRw releases a shared read lock on rwlock id.
 func (s *Scheduler) RUnlockRw(id uint64) error {
-	s.mu.Lock()
-	rw, ok := s.rwlocks[id]
-	s.mu.Unlock()
-	if ok {
-		rw.RUnlock()
+	rw, err := s.lookupRwLock(id)
+	if err != nil {
+		return err
 	}
+	rw.RUnlock()
 	return nil
 }
 
@@ -258,13 +276,19 @@ func (s *Scheduler) LockRw(ctx context.Context, id uint64) (memory.Value, error)
 
 // UnlockRw releases an exclusive write lock on rwlock id.
 func (s *Scheduler) UnlockRw(id uint64) error {
-	s.mu.Lock()
-	rw, ok := s.rwlocks[id]
-	s.mu.Unlock()
-	if ok {
-		rw.Unlock()
+	rw, err := s.lookupRwLock(id)
+	if err != nil {
+		return err
 	}
+	rw.Unlock()
 	return nil
+}
+
+// DropRwLock removes an rwlock handle from the scheduler map.
+func (s *Scheduler) DropRwLock(id uint64) {
+	s.mu.Lock()
+	delete(s.rwlocks, id)
+	s.mu.Unlock()
 }
 
 // SetRw updates the protected value inside rwlock id cleanly.
@@ -347,6 +371,30 @@ func (s *Scheduler) UpgradeWeak(id uint64) (uint64, bool) {
 	}
 	sl.refs++
 	return id, true
+}
+
+// DropShared decrements the strong ref-count for id and removes the slot when it reaches zero.
+func (s *Scheduler) DropShared(id uint64) error {
+	sl, err := s.lookupShared(id)
+	if err != nil {
+		return err
+	}
+	sl.mu.Lock()
+	if sl.refs > 0 {
+		sl.refs--
+	}
+	dead := sl.refs <= 0
+	if dead {
+		sl.alive = false
+		sl.val = memory.Value{}
+	}
+	sl.mu.Unlock()
+	if dead {
+		s.mu.Lock()
+		delete(s.shared, id)
+		s.mu.Unlock()
+	}
+	return nil
 }
 
 func (s *Scheduler) lookupShared(id uint64) (*sharedSlot, error) {

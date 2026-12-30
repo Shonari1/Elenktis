@@ -123,16 +123,27 @@ func BuildPackage(projectDir, outPath string) (*PackageSummary, error) {
 
 // VerifyPackage validates archive integrity, anti-bomb limits, path safety, zero symlinks/install scripts, and module resolution.
 func VerifyPackage(pkgPath, expectedSHA512 string) (*PackageSummary, error) {
-	info, err := os.Stat(pkgPath)
+	f, err := os.Open(pkgPath)
 	if err != nil {
 		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("package path is not a regular file")
 	}
 	if info.Size() > MaxPackageCompressedBytes {
 		return nil, fmt.Errorf("package exceeds max compressed size (%d > %d)", info.Size(), MaxPackageCompressedBytes)
 	}
-	rawArchive, err := os.ReadFile(pkgPath)
+	rawArchive, err := io.ReadAll(io.LimitReader(f, MaxPackageCompressedBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(rawArchive)) > MaxPackageCompressedBytes {
+		return nil, fmt.Errorf("package exceeds max compressed size (%d)", MaxPackageCompressedBytes)
 	}
 	sum := sha512.Sum512(rawArchive)
 	digest := hex.EncodeToString(sum[:])
@@ -196,6 +207,9 @@ func VerifyPackage(pkgPath, expectedSHA512 string) (*PackageSummary, error) {
 		}
 		if int64(len(data)) > MaxPackageEntryBytes {
 			return nil, fmt.Errorf("entry %q uncompressed data exceeds bound", clean)
+		}
+		if int64(len(data)) != hdr.Size {
+			return nil, fmt.Errorf("entry %q size mismatch (%d != %d)", clean, len(data), hdr.Size)
 		}
 		totalBytes += int64(len(data))
 		if totalBytes > MaxPackageUncompressedBytes {
@@ -288,9 +302,30 @@ func collectPackageEntries(projectDir string, units []*resolver.ModuleUnit) ([]p
 		if !isAllowedPackageFile(rel) {
 			return nil
 		}
-		raw, err := os.ReadFile(path)
+		f, err := os.Open(path)
 		if err != nil {
 			return err
+		}
+		info, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			_ = f.Close()
+			return fmt.Errorf("non-regular file forbidden in package: %q", path)
+		}
+		if info.Size() > MaxPackageEntryBytes {
+			_ = f.Close()
+			return fmt.Errorf("package file %q exceeds max entry size (%d)", rel, MaxPackageEntryBytes)
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, MaxPackageEntryBytes+1))
+		_ = f.Close()
+		if err != nil {
+			return err
+		}
+		if int64(len(raw)) > MaxPackageEntryBytes {
+			return fmt.Errorf("package file %q exceeds max entry size (%d)", rel, MaxPackageEntryBytes)
 		}
 		entries = append(entries, pkgEntry{relPath: rel, data: raw})
 		return nil

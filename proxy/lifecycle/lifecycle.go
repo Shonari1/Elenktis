@@ -133,10 +133,11 @@ func (s *Snapshot) SelfTest(ctx context.Context) error {
 
 // ManagerConfig configures atomic policy verification, post-quantum publisher signature trust, and auditing.
 type ManagerConfig struct {
-	LoadConfig      artifacts.LoadConfig
-	PublisherPubKey []byte
-	SnapshotOptions SnapshotOptions
-	Observability   *observability.Recorder
+	LoadConfig             artifacts.LoadConfig
+	PublisherPubKey        []byte
+	AllowUnsignedArtifacts bool
+	SnapshotOptions        SnapshotOptions
+	Observability          *observability.Recorder
 }
 
 // PolicyEvent describes an audited activation or rollback action.
@@ -167,11 +168,17 @@ type Manager struct {
 
 // NewManager initializes a lifecycle Manager with an optional pre-verified initial Snapshot.
 func NewManager(initial *Snapshot, cfg ManagerConfig) *Manager {
+	reqSig := cfg.LoadConfig.RequireSignature
 	if cfg.LoadConfig.MaxArtifactSize == 0 {
-		cfg.LoadConfig = artifacts.DefaultLoadConfig()
+		if cfg.AllowUnsignedArtifacts && len(cfg.PublisherPubKey) == 0 && !reqSig {
+			cfg.LoadConfig = artifacts.DevLoadConfig()
+		} else {
+			cfg.LoadConfig = artifacts.DefaultLoadConfig()
+		}
 	}
-	if len(cfg.PublisherPubKey) > 0 {
+	if reqSig || len(cfg.PublisherPubKey) > 0 || !cfg.AllowUnsignedArtifacts {
 		cfg.LoadConfig.RequireSignature = true
+		cfg.LoadConfig.AllowUnsigned = false
 	}
 	m := &Manager{cfg: cfg, nextGen: 1}
 	if initial != nil {
@@ -185,6 +192,24 @@ func NewManager(initial *Snapshot, cfg ManagerConfig) *Manager {
 		}
 	}
 	return m
+}
+
+// ValidateManagerConfig rejects configurations that require signatures without a valid trusted
+// publisher public key or omit publisher trust without an explicit dev-only override.
+func ValidateManagerConfig(cfg ManagerConfig) error {
+	if len(cfg.PublisherPubKey) > 0 {
+		if len(cfg.PublisherPubKey) != elcrypto.MLDSA65PublicKeySize {
+			return fmt.Errorf("invalid ML-DSA-65 publisher public key length %d", len(cfg.PublisherPubKey))
+		}
+		return nil
+	}
+	if cfg.LoadConfig.RequireSignature {
+		return fmt.Errorf("RequireSignature requires a trusted ML-DSA-65 PublisherPubKey; signature presence alone is not authenticity")
+	}
+	if !cfg.AllowUnsignedArtifacts {
+		return fmt.Errorf("trusted ML-DSA-65 publisher public key required")
+	}
+	return nil
 }
 
 // Active returns the currently live immutable policy Snapshot safely for concurrent readers.
@@ -203,6 +228,22 @@ func (m *Manager) CanRollback() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.previous != nil
+}
+
+// HasPublisherTrust reports whether a trusted publisher public key is configured.
+func (m *Manager) HasPublisherTrust() bool {
+	if m == nil {
+		return false
+	}
+	return len(m.cfg.PublisherPubKey) > 0
+}
+
+// AllowsUnsigned reports whether explicit dev-only unsigned artifact loading is enabled.
+func (m *Manager) AllowsUnsigned() bool {
+	if m == nil {
+		return false
+	}
+	return m.cfg.AllowUnsignedArtifacts
 }
 
 // Events returns a chronological copy of policy lifecycle audit records.
@@ -240,6 +281,9 @@ func (m *Manager) ActivateBytes(ctx context.Context, raw []byte, actor string) (
 		return nil, err
 	}
 
+	if err := ValidateManagerConfig(m.cfg); err != nil {
+		return recordFail("", err)
+	}
 	bundle, err := artifacts.LoadBytes(raw, m.cfg.LoadConfig)
 	if err != nil {
 		return recordFail("", fmt.Errorf("verify candidate .elrp artifact: %w", err))
@@ -303,7 +347,13 @@ func (m *Manager) Rollback(actor string) (*Snapshot, error) {
 	return target, nil
 }
 
+const maxLifecycleEvents = 1000
+
 func (m *Manager) recordEventLocked(action, actor, proxyID string, gen uint64, ver string, success bool, reason string) {
+	if len(m.events) >= maxLifecycleEvents {
+		copy(m.events, m.events[len(m.events)-maxLifecycleEvents+1:])
+		m.events = m.events[:maxLifecycleEvents-1]
+	}
 	m.events = append(m.events, PolicyEvent{
 		Timestamp:  time.Now().UTC(),
 		Action:     action,

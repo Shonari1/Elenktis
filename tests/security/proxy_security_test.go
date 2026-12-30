@@ -56,7 +56,7 @@ func compileProxyELRP(t *testing.T, src string) *artifacts.VerifiedBundle {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bundle, err := artifacts.LoadBytes(raw, artifacts.DefaultLoadConfig())
+	bundle, err := artifacts.LoadBytes(raw, artifacts.DevLoadConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,9 +179,10 @@ pub proxy Guard {
 	popPub, popPriv, _ := elcrypto.MLDSA65GenerateKey()
 
 	srv, err := listener.NewServer(listener.Config{
-		Bundle:              bundle,
-		DevHTTP:             true,
-		AllowPrivateBackend: true,
+		Bundle:                 bundle,
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
 		Authenticator: authentication.New(authentication.Config{
 			JWT: &authentication.JWTConfig{
 				AllowedAlgs: map[string]bool{"MLDSA65": true},
@@ -266,7 +267,25 @@ pub proxy Guard {
 		t.Fatalf("unexpected error envelope: %+v", errEnv)
 	}
 
-	// 6. Oversized upstream response bounded and rejected -> 502.
+	// 6. Double-encoded, triple-encoded, NUL, and overlong UTF-8 path traversal rejected before backend (0 new hits).
+	hitsBeforeTraversal := hits.Load()
+	traversalPaths := []string{
+		"/v1/%252e%252e/admin",
+		"/v1/items/%252f/secret",
+		"/v1/items/%255c/secret",
+		"/v1/%25252e%25252e/admin",
+		"/v1/items/%2500",
+		"/v1/%c0%afadmin",
+	}
+	for _, tp := range traversalPaths {
+		resp, _ = edge.Client().Get(edge.URL + tp)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || hits.Load() != hitsBeforeTraversal {
+			t.Fatalf("traversal path %q: expected 400 and 0 backend hits, got status=%d hits=%d", tp, resp.StatusCode, hits.Load()-hitsBeforeTraversal)
+		}
+	}
+
+	// 7. Oversized upstream response bounded and rejected -> 502.
 	resp, _ = edge.Client().Get(edge.URL + "/v1/oversize")
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadGateway {
@@ -322,9 +341,10 @@ pub proxy Guard {
 `
 	bundle := compileProxyELRP(t, src)
 	srv, err := listener.NewServer(listener.Config{
-		Bundle:              bundle,
-		DevHTTP:             true,
-		AllowPrivateBackend: true,
+		Bundle:                 bundle,
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
 	})
 	if err != nil {
 		t.Fatal(err)

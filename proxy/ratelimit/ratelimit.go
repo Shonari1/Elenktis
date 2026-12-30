@@ -3,11 +3,16 @@ package ratelimit
 import (
 	"context"
 	"hash/fnv"
+	"strconv"
 	"sync"
 	"time"
 
 	"elenktis/runtime/errors"
 )
+
+func scopedRateKey(routeID, kind, val string) string {
+	return strconv.Itoa(len(routeID)) + ":" + routeID + "|" + kind + "|" + strconv.Itoa(len(val)) + ":" + val
+}
 
 const (
 	numShards  = 64
@@ -104,7 +109,7 @@ func (l *Limiter) AllowIPContext(ctx context.Context, routeID, clientIP string, 
 	if l == nil || rpm <= 0 || clientIP == "" {
 		return nil
 	}
-	key := routeID + ":ip:" + clientIP
+	key := scopedRateKey(routeID, "ip", clientIP)
 	return l.allowKey(ctx, key, rpm, "rate limit exceeded for client address")
 }
 
@@ -118,7 +123,7 @@ func (l *Limiter) AllowSubjectContext(ctx context.Context, routeID, subjectID st
 	if l == nil || rpm <= 0 || subjectID == "" {
 		return nil
 	}
-	key := routeID + ":sub:" + subjectID
+	key := scopedRateKey(routeID, "sub", subjectID)
 	return l.allowKey(ctx, key, rpm, "rate limit exceeded for authenticated subject")
 }
 

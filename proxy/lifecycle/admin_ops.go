@@ -18,6 +18,10 @@ func registerExtendedAdminRoutes(mux *http.ServeMux, cfg AdminHandlerConfig, lim
 			if !ok {
 				return
 			}
+			if r.ContentLength > maxArt {
+				writeAdminJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "shadow .elrp payload exceeds limit"})
+				return
+			}
 			raw, err := io.ReadAll(io.LimitReader(r.Body, maxArt+1))
 			if err != nil || int64(len(raw)) > maxArt || len(raw) == 0 {
 				writeAdminJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid shadow .elrp payload size"})

@@ -27,11 +27,26 @@ func (vm *VM) step(ctx context.Context, cs *frames.CallStack, fr *frames.Frame, 
 	case bytecode.OpLoadFalse:
 		return memory.Value{}, false, cs.Push(memory.BoolVal(false))
 	case bytecode.OpLoadLocal, bytecode.OpCopyLocal:
-		return memory.Value{}, false, cs.Push(fr.Locals[inst.Operands[0]])
+		lid := inst.Operands[0]
+		if int(lid) >= len(fr.Locals) || !fr.LocalInit[lid] {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "attempted to read uninitialized local")
+		}
+		v := fr.Locals[lid]
+		if err := vm.heap.CheckValueAlive(v); err != nil {
+			return memory.Value{}, false, err
+		}
+		return memory.Value{}, false, cs.Push(v)
 	case bytecode.OpMoveLocal:
 		lid := inst.Operands[0]
+		if int(lid) >= len(fr.Locals) || !fr.LocalInit[lid] {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "attempted to move uninitialized local")
+		}
 		v := fr.Locals[lid]
+		if err := vm.heap.CheckValueAlive(v); err != nil {
+			return memory.Value{}, false, err
+		}
 		fr.LocalInit[lid] = false
+		fr.InvalidateLocal(lid)
 		return memory.Value{}, false, cs.Push(v)
 	case bytecode.OpStoreLocal:
 		v, err := cs.Pop()
@@ -39,21 +54,44 @@ func (vm *VM) step(ctx context.Context, cs *frames.CallStack, fr *frames.Frame, 
 			return memory.Value{}, false, err
 		}
 		lid := inst.Operands[0]
+		if int(lid) >= len(fr.Locals) {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "local index out of bounds")
+		}
+		if err := vm.heap.CheckValueAlive(v); err != nil {
+			return memory.Value{}, false, err
+		}
+		fr.RefreshLocalAlive(lid)
 		fr.Locals[lid] = v
 		fr.LocalInit[lid] = true
 		return memory.Value{}, false, nil
 	case bytecode.OpLoadGlobal:
+		gid := inst.Operands[0]
 		vm.gMu.RLock()
-		v := vm.globals[inst.Operands[0]]
+		if int(gid) >= len(vm.globals) {
+			vm.gMu.RUnlock()
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "global index out of bounds")
+		}
+		v := vm.globals[gid]
 		vm.gMu.RUnlock()
+		if err := vm.heap.CheckValueAlive(v); err != nil {
+			return memory.Value{}, false, err
+		}
 		return memory.Value{}, false, cs.Push(v)
 	case bytecode.OpStoreGlobal:
 		v, err := cs.Pop()
 		if err != nil {
 			return memory.Value{}, false, err
 		}
+		if memory.MaxArenaID(v) != 0 {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "cannot store arena-scoped value into global")
+		}
+		gid := inst.Operands[0]
 		vm.gMu.Lock()
-		vm.globals[inst.Operands[0]] = v
+		if int(gid) >= len(vm.globals) {
+			vm.gMu.Unlock()
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "global index out of bounds")
+		}
+		vm.globals[gid] = v
 		vm.gMu.Unlock()
 		return memory.Value{}, false, nil
 	case bytecode.OpPop:
@@ -65,17 +103,28 @@ func (vm *VM) step(ctx context.Context, cs *frames.CallStack, fr *frames.Frame, 
 			return memory.Value{}, false, err
 		}
 		return memory.Value{}, false, cs.Push(v)
-	case bytecode.OpBorrowShared:
-		return memory.Value{}, false, cs.Push(memory.RefVal(&fr.Locals[inst.Operands[0]], false))
-	case bytecode.OpBorrowMut:
-		return memory.Value{}, false, cs.Push(memory.RefVal(&fr.Locals[inst.Operands[0]], true))
+	case bytecode.OpBorrowShared, bytecode.OpBorrowMut:
+		lid := inst.Operands[0]
+		if int(lid) >= len(fr.Locals) || !fr.LocalInit[lid] {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "cannot borrow uninitialized or out-of-bounds local")
+		}
+		alive := fr.LocalAlive[lid]
+		if alive == nil {
+			alive = fr.RefreshLocalAlive(lid)
+		}
+		rv := memory.RefValWithLife(&fr.Locals[lid], inst.Op == bytecode.OpBorrowMut, alive)
+		rv.ArenaID = vm.heap.ActiveArenaID()
+		return memory.Value{}, false, cs.Push(rv)
 	case bytecode.OpDeref:
 		rv, err := cs.Pop()
 		if err != nil {
 			return memory.Value{}, false, err
 		}
-		if rv.Kind != memory.ValRef || rv.Ref == nil || rv.Ref.Slot == nil {
-			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "dereference on invalid ref")
+		if !memory.IsRefAlive(rv) {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "dereference on invalid or expired ref")
+		}
+		if err := vm.heap.CheckValueAlive(rv); err != nil {
+			return memory.Value{}, false, err
 		}
 		return memory.Value{}, false, cs.Push(*rv.Ref.Slot)
 	case bytecode.OpStoreDeref:
@@ -87,14 +136,24 @@ func (vm *VM) step(ctx context.Context, cs *frames.CallStack, fr *frames.Frame, 
 		if err != nil {
 			return memory.Value{}, false, err
 		}
-		if rv.Kind != memory.ValRef || rv.Ref == nil || rv.Ref.Slot == nil || !rv.Ref.Mutable {
-			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "store through non-mutable ref")
+		if !memory.IsRefAlive(rv) || !rv.Ref.Mutable {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "store through invalid, expired, or non-mutable ref")
+		}
+		if err := vm.heap.CheckValueAlive(val); err != nil {
+			return memory.Value{}, false, err
+		}
+		if memory.MaxArenaID(val) > rv.Ref.Slot.ArenaID {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "cannot store arena-scoped value through outer reference")
 		}
 		*rv.Ref.Slot = val
 		return memory.Value{}, false, nil
 	case bytecode.OpDropLocal:
 		lid := inst.Operands[0]
+		if int(lid) >= len(fr.Locals) {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "drop local index out of bounds")
+		}
 		vm.releaseLocalLock(fr, fr.Locals[lid])
+		fr.InvalidateLocal(lid)
 		fr.Locals[lid] = memory.UnitVal()
 		fr.LocalInit[lid] = false
 		return memory.Value{}, false, nil
@@ -121,6 +180,9 @@ func (vm *VM) step(ctx context.Context, cs *frames.CallStack, fr *frames.Frame, 
 		return memory.Value{}, false, nil
 	case bytecode.OpCall:
 		fid := inst.Operands[0]
+		if int(fid) >= len(mod.Functions) || mod.Functions[fid] == nil {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "call target function out of bounds")
+		}
 		args, err := cs.PopN(int(inst.Operands[1]))
 		if err != nil {
 			return memory.Value{}, false, err
@@ -147,6 +209,7 @@ func (vm *VM) step(ctx context.Context, cs *frames.CallStack, fr *frames.Frame, 
 			return memory.Value{}, false, err
 		}
 		cv := memory.ClosureVal(fid, caps)
+		cv.ArenaID = vm.heap.ActiveArenaID()
 		if err := vm.heap.TrackAlloc(1, memory.EstimateValueBytes(cv)); err != nil {
 			return memory.Value{}, false, err
 		}
@@ -163,13 +226,27 @@ func (vm *VM) step(ctx context.Context, cs *frames.CallStack, fr *frames.Frame, 
 		if calleeVal.Kind != memory.ValClosure || calleeVal.Closure == nil {
 			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "call target is not callable")
 		}
-		callee := mod.Functions[calleeVal.Closure.FuncID]
+		if err := vm.heap.CheckValueAlive(calleeVal); err != nil {
+			return memory.Value{}, false, err
+		}
+		fid := int(calleeVal.Closure.FuncID)
+		if fid < 0 || fid >= len(mod.Functions) || mod.Functions[fid] == nil {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "closure target function out of bounds")
+		}
+		callee := mod.Functions[fid]
+		if len(calleeVal.Closure.Captures) != int(callee.CaptureCount) {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "closure capture count mismatch")
+		}
 		fullArgs := append(append([]memory.Value(nil), calleeVal.Closure.Captures...), args...)
 		if _, err := cs.PushFrame(callee, fullArgs); err != nil {
 			return memory.Value{}, false, err
 		}
 		return memory.Value{}, false, nil
 	case bytecode.OpDeferPush:
+		const maxFrameDefers = 1024
+		if len(fr.Defers) >= maxFrameDefers {
+			return memory.Value{}, false, errors.New(errors.CodeVMResourceLimit, http.StatusServiceUnavailable, "frame defer limit exceeded")
+		}
 		fr.Defers = append(fr.Defers, inst.Operands[0])
 		return memory.Value{}, false, nil
 	case bytecode.OpDeferRun:
@@ -189,23 +266,41 @@ func (vm *VM) step(ctx context.Context, cs *frames.CallStack, fr *frames.Frame, 
 		return memory.Value{}, false, nil
 	case bytecode.OpArenaExit:
 		lid := uint16(inst.Operands[0])
+		if len(fr.Arenas) == 0 || fr.Arenas[len(fr.Arenas)-1] != lid {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "arena exit local ID mismatch")
+		}
 		if err := vm.heap.ExitArena(lid); err != nil {
 			return memory.Value{}, false, err
 		}
-		if len(fr.Arenas) > 0 {
-			fr.Arenas = fr.Arenas[:len(fr.Arenas)-1]
-		}
+		fr.Arenas = fr.Arenas[:len(fr.Arenas)-1]
 		return memory.Value{}, false, nil
 	case bytecode.OpArenaPromote:
-		return memory.Value{}, false, nil
+		v, err := cs.Pop()
+		if err != nil {
+			return memory.Value{}, false, err
+		}
+		promoted, err := vm.heap.PromoteValue(uint16(inst.Operands[0]), v)
+		if err != nil {
+			return memory.Value{}, false, err
+		}
+		return memory.Value{}, false, cs.Push(promoted)
 	case bytecode.OpReturn:
 		v, err := cs.Pop()
-		return v, true, err
+		if err != nil {
+			return memory.Value{}, false, err
+		}
+		if memory.MaxArenaID(v) != 0 {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "cannot return arena-scoped value")
+		}
+		return v, true, nil
 	case bytecode.OpReturnUnit:
 		return memory.UnitVal(), true, nil
 	case bytecode.OpTrap:
-		msg := mod.Constants[inst.Operands[0]].StrVal
-		return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, msg)
+		cidx := inst.Operands[0]
+		if int(cidx) >= len(mod.Constants) {
+			return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, "VM trap")
+		}
+		return memory.Value{}, false, errors.New(errors.CodeVMTrap, http.StatusInternalServerError, mod.Constants[cidx].StrVal)
 	default:
 		return vm.stepExtended(ctx, cs, fr, inst)
 	}

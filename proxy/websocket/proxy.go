@@ -3,11 +3,15 @@
 package websocket
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 
 	"elenktis/proxy/blueprint"
 	"elenktis/proxy/ratelimit"
@@ -31,9 +35,13 @@ func ValidateUpgrade(r *http.Request, policy *blueprint.WebSocketPolicySpec) err
 	}
 	if len(policy.AllowedOrigins) > 0 {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin == "" {
+			return errors.New(errors.CodeForbidden, http.StatusForbidden, "WebSocket origin header required")
+		}
 		allowed := false
 		for _, cand := range policy.AllowedOrigins {
-			if strings.EqualFold(strings.TrimSpace(cand), origin) {
+			c := strings.TrimSpace(cand)
+			if c != "" && strings.EqualFold(c, origin) {
 				allowed = true
 				break
 			}
@@ -45,23 +53,49 @@ func ValidateUpgrade(r *http.Request, policy *blueprint.WebSocketPolicySpec) err
 	return nil
 }
 
-// CheckFrameFields enforces allowed top-level JSON keys on WebSocket text messages when declared.
+// CheckFrameFields enforces allowed top-level JSON keys on WebSocket text messages when declared,
+// rejecting duplicate keys and trailing content.
 func CheckFrameFields(data []byte, allowed []string) error {
 	if len(allowed) == 0 {
 		return nil
 	}
-	var obj map[string]any
-	if err := json.Unmarshal(data, &obj); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "WebSocket frame must be valid JSON object")
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
 		return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "WebSocket frame must be valid JSON object")
 	}
 	set := make(map[string]bool, len(allowed))
 	for _, k := range allowed {
 		set[strings.TrimSpace(k)] = true
 	}
-	for k := range obj {
+	seen := make(map[string]bool)
+	for dec.More() {
+		kTok, err := dec.Token()
+		if err != nil {
+			return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "WebSocket frame must be valid JSON object")
+		}
+		k, ok := kTok.(string)
+		if !ok || seen[k] {
+			return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "duplicate or invalid WebSocket JSON field")
+		}
 		if !set[k] {
 			return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "unexpected WebSocket JSON field: "+k)
 		}
+		seen[k] = true
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "invalid WebSocket JSON value")
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "malformed WebSocket JSON object")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "trailing data in WebSocket JSON frame")
 	}
 	return nil
 }
@@ -106,17 +140,24 @@ func ProxyWithClient(ctx context.Context, w http.ResponseWriter, r *http.Request
 	}
 	defer client.Close()
 
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	wsRateKey := strconv.Itoa(len(rateKey)) + ":" + rateKey + ":ws"
+
 	errCh := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
 	// Client -> Upstream with canonical-IP rate-limit and JSON field checks.
 	go func() {
+		defer wg.Done()
 		for {
-			msg, rErr := client.Recv(ctx)
+			msg, rErr := client.Recv(pctx)
 			if rErr != nil || msg.Opcode == network.WSClose {
 				errCh <- rErr
 				return
 			}
 			if lim != nil && policy.MessagesPerMinute > 0 {
-				if lErr := lim.AllowIPContext(ctx, rateKey+":ws", clientIP, policy.MessagesPerMinute); lErr != nil {
+				if lErr := lim.AllowIPContext(pctx, wsRateKey, clientIP, policy.MessagesPerMinute); lErr != nil {
 					errCh <- lErr
 					return
 				}
@@ -129,9 +170,9 @@ func ProxyWithClient(ctx context.Context, w http.ResponseWriter, r *http.Request
 			}
 			var wErr error
 			if msg.Opcode == network.WSText {
-				wErr = upstream.SendText(ctx, string(msg.Data))
+				wErr = upstream.SendText(pctx, string(msg.Data))
 			} else {
-				wErr = upstream.SendBinary(ctx, msg.Data)
+				wErr = upstream.SendBinary(pctx, msg.Data)
 			}
 			if wErr != nil {
 				errCh <- wErr
@@ -142,17 +183,18 @@ func ProxyWithClient(ctx context.Context, w http.ResponseWriter, r *http.Request
 
 	// Upstream -> Client.
 	go func() {
+		defer wg.Done()
 		for {
-			msg, rErr := upstream.Recv(ctx)
+			msg, rErr := upstream.Recv(pctx)
 			if rErr != nil || msg.Opcode == network.WSClose {
 				errCh <- rErr
 				return
 			}
 			var wErr error
 			if msg.Opcode == network.WSText {
-				wErr = client.SendText(ctx, string(msg.Data))
+				wErr = client.SendText(pctx, string(msg.Data))
 			} else {
-				wErr = client.SendBinary(ctx, msg.Data)
+				wErr = client.SendBinary(pctx, msg.Data)
 			}
 			if wErr != nil {
 				errCh <- wErr
@@ -163,8 +205,12 @@ func ProxyWithClient(ctx context.Context, w http.ResponseWriter, r *http.Request
 
 	select {
 	case <-ctx.Done():
-		return true, ctx.Err()
-	case err := <-errCh:
-		return true, err
+		err = ctx.Err()
+	case err = <-errCh:
 	}
+	cancel()
+	_ = client.Close()
+	_ = upstream.Close()
+	wg.Wait()
+	return true, err
 }

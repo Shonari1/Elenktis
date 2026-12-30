@@ -3,6 +3,7 @@
 package cache
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -19,6 +20,7 @@ import (
 
 const (
 	defaultMaxEntries     = 2048
+	defaultMaxTotalBytes  = uint64(64 * 1024 * 1024)
 	defaultMaxObjectBytes = uint64(256 * 1024)
 	defaultTTL            = 30 * time.Second
 )
@@ -33,13 +35,22 @@ type Entry struct {
 	ExpiresAt   time.Time         `json:"expires_at"`
 }
 
+type lruNode struct {
+	key   string
+	entry Entry
+	size  uint64
+}
+
 // Store provides bounded in-memory caching with optional Redis persistence.
 type Store struct {
-	mu      sync.RWMutex
-	entries map[string]Entry
-	maxEnt  int
-	redis   *redisclient.Client
-	nowFn   func() time.Time
+	mu       sync.Mutex
+	entries  map[string]*list.Element
+	lru      *list.List
+	maxEnt   int
+	maxBytes uint64
+	curBytes uint64
+	redis    *redisclient.Client
+	nowFn    func() time.Time
 }
 
 // New constructs a bounded response cache store. redis may be nil for local-only caching.
@@ -51,11 +62,45 @@ func New(maxEntries int, redis *redisclient.Client, nowFn func() time.Time) *Sto
 		nowFn = time.Now
 	}
 	return &Store{
-		entries: make(map[string]Entry),
-		maxEnt:  maxEntries,
-		redis:   redis,
-		nowFn:   nowFn,
+		entries:  make(map[string]*list.Element),
+		lru:      list.New(),
+		maxEnt:   maxEntries,
+		maxBytes: defaultMaxTotalBytes,
+		redis:    redis,
+		nowFn:    nowFn,
 	}
+}
+
+func hasCacheDirective(hdrs http.Header, names ...string) bool {
+	if hdrs == nil {
+		return false
+	}
+	for _, raw := range hdrs.Values("Cache-Control") {
+		for _, tok := range strings.Split(raw, ",") {
+			d := strings.ToLower(strings.TrimSpace(tok))
+			for _, name := range names {
+				if d == name || strings.HasPrefix(d, name+"=") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isZeroMaxAge(hdrs http.Header) bool {
+	if hdrs == nil {
+		return false
+	}
+	for _, raw := range hdrs.Values("Cache-Control") {
+		for _, tok := range strings.Split(raw, ",") {
+			d := strings.ToLower(strings.TrimSpace(tok))
+			if d == "max-age=0" || d == "s-maxage=0" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // IsCacheableRequest reports whether a request qualifies for response caching.
@@ -69,21 +114,23 @@ func IsCacheableRequest(spec *blueprint.CachePolicySpec, method, authMode string
 	}
 	if reqHeaders != nil {
 		for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Elenktis-Session", "X-Api-Key", "X-Auth-Token"} {
-			if reqHeaders.Get(h) != "" {
+			if len(reqHeaders.Values(h)) > 0 {
 				return false
 			}
 		}
-		if strings.Contains(strings.ToLower(reqHeaders.Get("Cache-Control")), "no-store") {
+		if hasCacheDirective(reqHeaders, "no-store", "no-cache") || isZeroMaxAge(reqHeaders) {
 			return false
 		}
 	}
 	return true
 }
 
-// BuildKey produces a deterministic SHA-256 cache key scoped to route, path, query, and vary headers.
-func BuildKey(routeID, canonicalPath, rawQuery string, spec *blueprint.CachePolicySpec, reqHeaders http.Header) string {
+// BuildKeyWithHost produces a deterministic SHA-256 cache key scoped to route, host, path, query, and vary headers.
+func BuildKeyWithHost(routeID, host, canonicalPath, rawQuery string, spec *blueprint.CachePolicySpec, reqHeaders http.Header) string {
 	var b strings.Builder
 	b.WriteString(routeID)
+	b.WriteByte('\n')
+	b.WriteString(strings.ToLower(strings.TrimSpace(host)))
 	b.WriteByte('\n')
 	b.WriteString(canonicalPath)
 	b.WriteByte('?')
@@ -107,23 +154,34 @@ func BuildKey(routeID, canonicalPath, rawQuery string, spec *blueprint.CachePoli
 	return "elenktis:cache:" + hex.EncodeToString(sum[:])
 }
 
+// BuildKey produces a deterministic SHA-256 cache key scoped to route, host header, path, query, and vary headers.
+func BuildKey(routeID, canonicalPath, rawQuery string, spec *blueprint.CachePolicySpec, reqHeaders http.Header) string {
+	host := ""
+	if reqHeaders != nil {
+		host = reqHeaders.Get("Host")
+	}
+	return BuildKeyWithHost(routeID, host, canonicalPath, rawQuery, spec, reqHeaders)
+}
+
 // Lookup returns a fresh cached Entry for key if present.
 func (s *Store) Lookup(ctx context.Context, key string) (*Entry, bool) {
 	if s == nil {
 		return nil, false
 	}
 	now := s.nowFn()
-	s.mu.RLock()
-	e, ok := s.entries[key]
-	s.mu.RUnlock()
+	s.mu.Lock()
+	elem, ok := s.entries[key]
 	if ok {
-		if now.Before(e.ExpiresAt) {
-			return cloneEntry(e), true
+		node := elem.Value.(*lruNode)
+		if now.Before(node.entry.ExpiresAt) {
+			s.lru.MoveToFront(elem)
+			cp := cloneEntry(node.entry)
+			s.mu.Unlock()
+			return cp, true
 		}
-		s.mu.Lock()
-		delete(s.entries, key)
-		s.mu.Unlock()
+		s.removeElementLocked(elem)
 	}
+	s.mu.Unlock()
 	if s.redis != nil {
 		raw, err := s.redis.Get(ctx, key)
 		if err == nil && raw != "" {
@@ -137,7 +195,7 @@ func (s *Store) Lookup(ctx context.Context, key string) (*Entry, bool) {
 	return nil, false
 }
 
-// Store saves a public GET response when permitted by Cache-Control and size bounds.
+// Store saves a public GET response when permitted by Cache-Control, Vary, and size bounds.
 func (s *Store) Store(ctx context.Context, key string, spec *blueprint.CachePolicySpec, statusCode int, hdrs http.Header, body []byte) bool {
 	if s == nil || spec == nil || !spec.Enabled {
 		return false
@@ -146,12 +204,26 @@ func (s *Store) Store(ctx context.Context, key string, spec *blueprint.CachePoli
 		return false
 	}
 	if hdrs != nil {
-		cc := strings.ToLower(hdrs.Get("Cache-Control"))
-		if strings.Contains(cc, "no-store") || strings.Contains(cc, "private") {
+		if hasCacheDirective(hdrs, "no-store", "no-cache", "private") || isZeroMaxAge(hdrs) {
 			return false
 		}
-		if hdrs.Get("Set-Cookie") != "" {
+		if len(hdrs.Values("Set-Cookie")) > 0 {
 			return false
+		}
+		declaredVary := make(map[string]bool, len(spec.VaryHeaders))
+		for _, vh := range spec.VaryHeaders {
+			declaredVary[strings.ToLower(strings.TrimSpace(vh))] = true
+		}
+		for _, rawVary := range hdrs.Values("Vary") {
+			for _, part := range strings.Split(rawVary, ",") {
+				v := strings.ToLower(strings.TrimSpace(part))
+				if v == "" {
+					continue
+				}
+				if v == "*" || !declaredVary[v] {
+					return false
+				}
+			}
 		}
 	}
 	maxBytes := spec.MaxObjectBytes
@@ -171,11 +243,11 @@ func (s *Store) Store(ctx context.Context, key string, spec *blueprint.CachePoli
 	if hdrs != nil {
 		ct = hdrs.Get("Content-Type")
 		etag = hdrs.Get("ETag")
-		if cc := hdrs.Get("Cache-Control"); cc != "" {
-			savedHdrs["Cache-Control"] = cc
+		if ccs := hdrs.Values("Cache-Control"); len(ccs) > 0 {
+			savedHdrs["Cache-Control"] = strings.Join(ccs, ", ")
 		}
-		if vary := hdrs.Get("Vary"); vary != "" {
-			savedHdrs["Vary"] = vary
+		if varies := hdrs.Values("Vary"); len(varies) > 0 {
+			savedHdrs["Vary"] = strings.Join(varies, ", ")
 		}
 	}
 	e := Entry{
@@ -188,8 +260,12 @@ func (s *Store) Store(ctx context.Context, key string, spec *blueprint.CachePoli
 	}
 	s.storeLocal(key, e, now)
 	if s.redis != nil {
-		if raw, err := json.Marshal(e); err == nil {
-			_ = s.redis.SetMillis(ctx, key, string(raw), ttl)
+		raw, err := json.Marshal(e)
+		if err != nil {
+			return false
+		}
+		if err := s.redis.SetMillis(ctx, key, string(raw), ttl); err != nil {
+			return false
 		}
 	}
 	return true
@@ -213,27 +289,57 @@ func MatchETag(ifNoneMatch, etag string) bool {
 	return false
 }
 
+func (s *Store) removeElementLocked(elem *list.Element) {
+	node := elem.Value.(*lruNode)
+	s.lru.Remove(elem)
+	delete(s.entries, node.key)
+	if s.curBytes >= node.size {
+		s.curBytes -= node.size
+	} else {
+		s.curBytes = 0
+	}
+}
+
+func entrySize(e Entry) uint64 {
+	sz := uint64(len(e.Body)) + uint64(len(e.ContentType)) + uint64(len(e.ETag))
+	for k, v := range e.Headers {
+		sz += uint64(len(k)) + uint64(len(v))
+	}
+	return sz
+}
+
 func (s *Store) storeLocal(key string, e Entry, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.entries[key]; !exists && len(s.entries) >= s.maxEnt {
-		var earliestKey string
-		var earliestExp time.Time
-		for k, v := range s.entries {
-			if !now.Before(v.ExpiresAt) {
-				delete(s.entries, k)
-				continue
-			}
-			if earliestKey == "" || v.ExpiresAt.Before(earliestExp) {
-				earliestKey = k
-				earliestExp = v.ExpiresAt
-			}
-		}
-		if len(s.entries) >= s.maxEnt && earliestKey != "" {
-			delete(s.entries, earliestKey)
-		}
+	sz := entrySize(e)
+	if s.maxBytes > 0 && sz > s.maxBytes {
+		return
 	}
-	s.entries[key] = e
+	if elem, exists := s.entries[key]; exists {
+		s.removeElementLocked(elem)
+	}
+	for len(s.entries) >= s.maxEnt || (s.maxBytes > 0 && s.curBytes+sz > s.maxBytes) {
+		back := s.lru.Back()
+		if back == nil {
+			break
+		}
+		s.removeElementLocked(back)
+	}
+	// Evict any expired tail entries opportunistically (bounded to 4 steps).
+	for i := 0; i < 4; i++ {
+		back := s.lru.Back()
+		if back == nil {
+			break
+		}
+		if !now.Before(back.Value.(*lruNode).entry.ExpiresAt) {
+			s.removeElementLocked(back)
+			continue
+		}
+		break
+	}
+	elem := s.lru.PushFront(&lruNode{key: key, entry: e, size: sz})
+	s.entries[key] = elem
+	s.curBytes += sz
 }
 
 func cloneEntry(e Entry) *Entry {

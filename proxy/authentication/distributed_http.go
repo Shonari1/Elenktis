@@ -52,9 +52,11 @@ func (h *HTTPSessionBackend) Get(ctx context.Context, tokenHash string) (Session
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return SessionRecord{}, false, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return SessionRecord{}, false, fmt.Errorf("remote session service returned %d", resp.StatusCode)
 	}
 	var rec SessionRecord
@@ -85,6 +87,7 @@ func (h *HTTPSessionBackend) Put(ctx context.Context, tokenHash string, rec Sess
 	if err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("remote session service returned %d", resp.StatusCode)
@@ -110,6 +113,7 @@ func (h *HTTPSessionBackend) Delete(ctx context.Context, tokenHash string) error
 	if err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("remote session service returned %d", resp.StatusCode)
@@ -133,6 +137,7 @@ func (h *HTTPSessionBackend) Ping(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("remote session service unhealthy (%d)", resp.StatusCode)
@@ -148,13 +153,19 @@ func validTokenHash(h string) bool {
 	return err == nil
 }
 
+func writeSessionJSONErr(w http.ResponseWriter, status int, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body))
+}
+
 // NewSharedSessionHandler serves distributed session get/put/delete/healthz over HTTP.
 func NewSharedSessionHandler(backend SessionBackend, authToken string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if p, ok := backend.(interface{ Ping(context.Context) error }); ok {
 			if err := p.Ping(r.Context()); err != nil {
-				http.Error(w, `{"status":"unavailable"}`, http.StatusServiceUnavailable)
+				writeSessionJSONErr(w, http.StatusServiceUnavailable, `{"status":"unavailable"}`)
 				return
 			}
 		}
@@ -167,16 +178,16 @@ func NewSharedSessionHandler(backend SessionBackend, authToken string) http.Hand
 		}
 		h := r.URL.Query().Get("token_hash")
 		if !validTokenHash(h) {
-			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
+			writeSessionJSONErr(w, http.StatusBadRequest, `{"error":"bad request"}`)
 			return
 		}
 		rec, ok, err := backend.Get(r.Context(), h)
 		if err != nil {
-			http.Error(w, `{"error":"unavailable"}`, http.StatusServiceUnavailable)
+			writeSessionJSONErr(w, http.StatusServiceUnavailable, `{"error":"unavailable"}`)
 			return
 		}
 		if !ok {
-			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+			writeSessionJSONErr(w, http.StatusNotFound, `{"error":"not found"}`)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -188,7 +199,7 @@ func NewSharedSessionHandler(backend SessionBackend, authToken string) http.Hand
 		}
 		var req sessionPutReq
 		if err := json.NewDecoder(io.LimitReader(r.Body, 32768)).Decode(&req); err != nil || !validTokenHash(req.TokenHash) {
-			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
+			writeSessionJSONErr(w, http.StatusBadRequest, `{"error":"bad request"}`)
 			return
 		}
 		if req.Record.ExpiresAt.IsZero() {
@@ -197,7 +208,7 @@ func NewSharedSessionHandler(backend SessionBackend, authToken string) http.Hand
 			req.Record.ExpiresAt = maxExp
 		}
 		if err := backend.Put(r.Context(), req.TokenHash, req.Record); err != nil {
-			http.Error(w, `{"error":"unavailable"}`, http.StatusServiceUnavailable)
+			writeSessionJSONErr(w, http.StatusServiceUnavailable, `{"error":"unavailable"}`)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -211,11 +222,11 @@ func NewSharedSessionHandler(backend SessionBackend, authToken string) http.Hand
 			TokenHash string `json:"token_hash"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil || !validTokenHash(req.TokenHash) {
-			http.Error(w, `{"error":"bad request"}`, http.StatusBadRequest)
+			writeSessionJSONErr(w, http.StatusBadRequest, `{"error":"bad request"}`)
 			return
 		}
 		if err := backend.Delete(r.Context(), req.TokenHash); err != nil {
-			http.Error(w, `{"error":"unavailable"}`, http.StatusServiceUnavailable)
+			writeSessionJSONErr(w, http.StatusServiceUnavailable, `{"error":"unavailable"}`)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

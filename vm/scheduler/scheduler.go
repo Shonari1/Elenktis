@@ -215,10 +215,15 @@ func (s *Scheduler) GroupCancel(groupID uint64) error {
 	return nil
 }
 
-// GroupClose cancels remaining tasks and waits for every child in groupID cleanly.
+// GroupClose cancels remaining tasks, waits for every child in groupID, and removes it from the registry.
 func (s *Scheduler) GroupClose(groupID uint64) error {
-	g, err := s.lookupGroup(groupID)
-	if err != nil {
+	s.mu.Lock()
+	g, ok := s.groups[groupID]
+	if ok {
+		delete(s.groups, groupID)
+	}
+	s.mu.Unlock()
+	if !ok {
 		return nil
 	}
 	return g.Close()

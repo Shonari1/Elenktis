@@ -19,6 +19,7 @@ import (
 	"elenktis/compiler/types"
 	"elenktis/compiler/verifier"
 	"elenktis/internal/version"
+	"elenktis/vm/frames"
 	"elenktis/vm/memory"
 )
 
@@ -292,5 +293,107 @@ func TestVMRejectsMalformedBytecodeAndCorruptArtifact(t *testing.T) {
 	}
 	if _, err := LoadArtifact([]byte("NOT_AN_ARTIFACT"), DefaultConfig()); err == nil {
 		t.Fatalf("expected LoadArtifact to reject corrupt binary container")
+	}
+}
+
+func TestVMClosureArityTypeAndUninitializedLocalTrap(t *testing.T) {
+	callee := &bytecode.FuncChunk{
+		ID:         0,
+		Name:       "callee",
+		ParamTypes: []bytecode.TypeTag{bytecode.TypeInt},
+		LocalTypes: []bytecode.TypeTag{bytecode.TypeInt},
+		ReturnType: bytecode.TypeInt,
+		MaxStack:   4,
+		Code:       []byte{byte(bytecode.OpLoadLocal), 0, 0, byte(bytecode.OpReturn)},
+	}
+	caller := &bytecode.FuncChunk{
+		ID:         1,
+		Name:       "caller",
+		ReturnType: bytecode.TypeInt,
+		MaxStack:   8,
+		LocalTypes: []bytecode.TypeTag{bytecode.TypeInt},
+		Code:       []byte{byte(bytecode.OpReturn)},
+	}
+	mod := &bytecode.Module{
+		BytecodeVersion: version.BytecodeVersion,
+		EntryPoint:      1,
+		Functions:       []*bytecode.FuncChunk{callee, caller},
+	}
+	vm, err := New(&LoadedProgram{Module: mod}, DefaultConfig())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Runtime OpLoadLocal on uninitialized slot MUST trap.
+	cs := frames.NewCallStack(vm.meter)
+	fr, err := cs.PushFrame(caller, nil)
+	if err != nil {
+		t.Fatalf("PushFrame caller: %v", err)
+	}
+	if _, _, err := vm.step(context.Background(), cs, fr, bytecode.DecodedInst{Op: bytecode.OpLoadLocal, Operands: []uint32{0}}); err == nil || !strings.Contains(err.Error(), "uninitialized") {
+		t.Fatalf("expected uninitialized local trap, got %v", err)
+	}
+
+	// Runtime OpCallClosure missing arg MUST trap.
+	_ = cs.Push(memory.ClosureVal(0, nil))
+	if _, _, err := vm.step(context.Background(), cs, fr, bytecode.DecodedInst{Op: bytecode.OpCallClosure, Operands: []uint32{0}}); err == nil || !strings.Contains(err.Error(), "arity") {
+		t.Fatalf("expected closure arity error for missing arg, got %v", err)
+	}
+
+	// Runtime OpCallClosure excessive args MUST trap.
+	_ = cs.Push(memory.ClosureVal(0, nil))
+	_ = cs.Push(memory.IntVal(1))
+	_ = cs.Push(memory.IntVal(2))
+	if _, _, err := vm.step(context.Background(), cs, fr, bytecode.DecodedInst{Op: bytecode.OpCallClosure, Operands: []uint32{2}}); err == nil || !strings.Contains(err.Error(), "arity") {
+		t.Fatalf("expected closure arity error for excessive args, got %v", err)
+	}
+
+	// Runtime OpCallClosure wrong arg type MUST trap.
+	_ = cs.Push(memory.ClosureVal(0, nil))
+	_ = cs.Push(memory.StringVal("not-an-int"))
+	if _, _, err := vm.step(context.Background(), cs, fr, bytecode.DecodedInst{Op: bytecode.OpCallClosure, Operands: []uint32{1}}); err == nil || !strings.Contains(err.Error(), "type") {
+		t.Fatalf("expected closure type error for string passed as Int, got %v", err)
+	}
+}
+
+func TestVerifyHookSignatureRejectsInvalidSignatures(t *testing.T) {
+	cases := []struct {
+		name        string
+		fn          *bytecode.FuncChunk
+		stage       string
+		expectsBody bool
+	}{
+		{
+			name:        "wrong param count",
+			fn:          &bytecode.FuncChunk{ID: 0, Name: "bad_arity", ParamTypes: []bytecode.TypeTag{bytecode.TypeProxy}},
+			stage:       "after_schema_validation",
+			expectsBody: true,
+		},
+		{
+			name:        "nonzero capture count",
+			fn:          &bytecode.FuncChunk{ID: 0, Name: "capturing", CaptureCount: 1, ParamTypes: []bytecode.TypeTag{bytecode.TypeProxy}},
+			stage:       "before_forward",
+			expectsBody: false,
+		},
+		{
+			name:        "wrong param type",
+			fn:          &bytecode.FuncChunk{ID: 0, Name: "int_param", ParamTypes: []bytecode.TypeTag{bytecode.TypeInt}},
+			stage:       "after_authentication",
+			expectsBody: false,
+		},
+		{
+			name:        "async hook",
+			fn:          &bytecode.FuncChunk{ID: 0, Name: "async_hook", Async: true, ParamTypes: []bytecode.TypeTag{bytecode.TypeProxy}},
+			stage:       "before_forward",
+			expectsBody: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prog := &LoadedProgram{Module: &bytecode.Module{Functions: []*bytecode.FuncChunk{tc.fn}}}
+			if err := prog.VerifyHookSignature(0, tc.stage, tc.expectsBody); err == nil {
+				t.Fatalf("expected VerifyHookSignature to reject %s", tc.name)
+			}
+		})
 	}
 }

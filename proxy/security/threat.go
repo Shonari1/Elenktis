@@ -2,7 +2,6 @@ package security
 
 import (
 	"context"
-	"hash/fnv"
 	"net/netip"
 	"sync"
 	"time"
@@ -49,6 +48,7 @@ type ThreatScorer struct {
 	shards      [threatShards]threatShard
 	maxPerShard int
 	nowFunc     func() time.Time
+	backendMu   sync.RWMutex
 	backend     ThreatBackend
 }
 
@@ -212,7 +212,7 @@ func (t *ThreatScorer) scoreKey(key string, now time.Time) int {
 }
 
 func (t *ThreatScorer) decayLocked(e *threatEntry, now time.Time) {
-	if !e.blocked.IsZero() && now.After(e.blocked) {
+	if !e.blocked.IsZero() && !now.Before(e.blocked) {
 		e.blocked = time.Time{}
 		e.score = 0
 		e.lastSeen = now
@@ -229,9 +229,16 @@ func (t *ThreatScorer) decayLocked(e *threatEntry, now time.Time) {
 }
 
 func (t *ThreatScorer) shardFor(key string) *threatShard {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return &t.shards[h.Sum32()%threatShards]
+	const (
+		offset32 uint32 = 2166136261
+		prime32  uint32 = 16777619
+	)
+	h := offset32
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= prime32
+	}
+	return &t.shards[h%threatShards]
 }
 
 func subnetKey(rawIP string) string {

@@ -164,6 +164,10 @@ func (c *HTTPClient) Do(ctx context.Context, reqSpec *HTTPRequest) (*HTTPRespons
 	}
 	defer resp.Body.Close()
 
+	if resp.ContentLength > c.cfg.MaxBodyBytes {
+		return nil, errors.New(errors.CodePayloadTooLarge, http.StatusBadGateway,
+			fmt.Sprintf("HTTP response body exceeded max limit %d bytes", c.cfg.MaxBodyBytes))
+	}
 	limited := io.LimitReader(resp.Body, c.cfg.MaxBodyBytes+1)
 	rawBody, err := io.ReadAll(limited)
 	if err != nil {

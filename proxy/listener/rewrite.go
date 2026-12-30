@@ -49,6 +49,9 @@ func isSafeRewriteHeader(name string) bool {
 	if lk == "" || strings.ContainsAny(lk, "\r\n\t\x00: ") {
 		return false
 	}
+	if strings.HasPrefix(lk, "x-elenktis-internal-") || lk == "x-elenktis-mirror" {
+		return false
+	}
 	return !blockedRewriteHeaders[lk]
 }
 
@@ -64,7 +67,7 @@ func ApplyRewrite(spec *blueprint.RewriteSpec, path, rawQuery string, hdrs http.
 		if trimmed == "" || !strings.HasPrefix(trimmed, "/") {
 			trimmed = "/" + trimmed
 		}
-		if !strings.Contains(trimmed, "..") {
+		if !strings.Contains(trimmed, "..") && !strings.Contains(trimmed, "\\") && !strings.Contains(trimmed, "//") {
 			outPath = trimmed
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	elcrypto "elenktis/stdlib/crypto"
 	"elenktis/stdlib/network"
 )
 
@@ -115,7 +116,9 @@ func (c *JWKSCache) Start(ctx context.Context) {
 			case <-rctx.Done():
 				return
 			case <-t.C:
-				_ = c.Refresh(rctx)
+				if err := c.Refresh(rctx); err != nil {
+					c.evictExpired(c.cfg.NowFunc())
+				}
 			}
 		}
 	}()
@@ -153,6 +156,7 @@ func (c *JWKSCache) Refresh(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("JWKS endpoint returned HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJWKSBodyBytes+1))
@@ -167,6 +171,9 @@ func (c *JWKSCache) Refresh(ctx context.Context) error {
 
 // LoadJSON parses a JWKS JSON payload and performs overlap-window key rotation.
 func (c *JWKSCache) LoadJSON(raw []byte) error {
+	if _, err := decodeStrictJSONObject(raw); err != nil {
+		return fmt.Errorf("invalid JWKS JSON: %w", err)
+	}
 	var doc jwksDoc
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return fmt.Errorf("invalid JWKS JSON: %w", err)
@@ -239,16 +246,42 @@ func (c *JWKSCache) Snapshot() (ml65, ml87, hmacKeys map[string][]byte) {
 	return
 }
 
+func (c *JWKSCache) evictExpired(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for kid, prev := range c.keys {
+		if !prev.retiredAt.IsZero() && now.Sub(prev.retiredAt) > c.cfg.GracePeriod {
+			delete(c.keys, kid)
+		}
+	}
+}
+
 func decodeJWKMaterial(e jwkEntry) (string, []byte, bool) {
+	kty := strings.ToUpper(strings.TrimSpace(e.Kty))
 	switch strings.ToUpper(strings.TrimSpace(e.Alg)) {
-	case "ML-DSA-65", "ML-DSA-87":
-		raw, err := decodeBase64URLOrStd(e.X)
-		if err != nil || len(raw) == 0 {
+	case "ML-DSA-65", "MLDSA65":
+		if kty != "" && kty != "AKP" && kty != "OKP" && kty != "ML-DSA" {
 			return "", nil, false
 		}
-		return strings.ToUpper(strings.TrimSpace(e.Alg)), raw, true
+		raw, err := decodeBase64URL(e.X)
+		if err != nil || len(raw) != elcrypto.MLDSA65PublicKeySize {
+			return "", nil, false
+		}
+		return "ML-DSA-65", raw, true
+	case "ML-DSA-87", "MLDSA87":
+		if kty != "" && kty != "AKP" && kty != "OKP" && kty != "ML-DSA" {
+			return "", nil, false
+		}
+		raw, err := decodeBase64URL(e.X)
+		if err != nil || len(raw) != elcrypto.MLDSA87PublicKeySize {
+			return "", nil, false
+		}
+		return "ML-DSA-87", raw, true
 	case "HS512":
-		raw, err := decodeBase64URLOrStd(e.K)
+		if kty != "" && kty != "OCT" {
+			return "", nil, false
+		}
+		raw, err := decodeBase64URL(e.K)
 		if err != nil || len(raw) < 32 {
 			return "", nil, false
 		}
@@ -258,7 +291,7 @@ func decodeJWKMaterial(e jwkEntry) (string, []byte, bool) {
 	}
 }
 
-func decodeBase64URLOrStd(s string) ([]byte, error) {
+func decodeBase64URL(s string) ([]byte, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return nil, fmt.Errorf("empty key material")
@@ -266,8 +299,5 @@ func decodeBase64URLOrStd(s string) ([]byte, error) {
 	if b, err := base64.RawURLEncoding.DecodeString(s); err == nil {
 		return b, nil
 	}
-	if b, err := base64.URLEncoding.DecodeString(s); err == nil {
-		return b, nil
-	}
-	return base64.StdEncoding.DecodeString(s)
+	return base64.URLEncoding.DecodeString(s)
 }

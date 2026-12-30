@@ -12,9 +12,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -133,6 +136,17 @@ func Load(certPEM, keyPEM []byte) (*Authority, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !root.IsCA || root.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return nil, fmt.Errorf("loaded certificate is not a signing CA")
+	}
+	now := time.Now().UTC()
+	if now.Before(root.NotBefore) || now.After(root.NotAfter) {
+		return nil, fmt.Errorf("CA certificate is expired or not yet valid")
+	}
+	pub, ok := root.PublicKey.(*ecdsa.PublicKey)
+	if !ok || !pub.Equal(&key.PublicKey) {
+		return nil, fmt.Errorf("CA private key does not match certificate public key")
+	}
 	return &Authority{
 		root:    root,
 		rootKey: key,
@@ -219,8 +233,16 @@ func (a *Authority) RevokeWithTTL(ctx context.Context, serialHex string, ttl tim
 		ttl = 24 * time.Hour
 	}
 	now := time.Now().UTC()
+	exp := now.Add(ttl)
 	a.mu.Lock()
-	a.revoked[s] = now
+	if len(a.revoked) > 1024 {
+		for k, v := range a.revoked {
+			if !v.After(now) {
+				delete(a.revoked, k)
+			}
+		}
+	}
+	a.revoked[s] = exp
 	rc := a.redis
 	pref := a.prefix
 	a.mu.Unlock()
@@ -231,59 +253,89 @@ func (a *Authority) RevokeWithTTL(ctx context.Context, serialHex string, ttl tim
 }
 
 // IsRevoked reports whether serialHex has been revoked locally or in Redis.
+// Fails closed (returns true) when Redis is configured and returns a non-ErrNil error.
 func (a *Authority) IsRevoked(ctx context.Context, serialHex string) bool {
 	s := strings.ToLower(strings.TrimSpace(serialHex))
+	now := time.Now().UTC()
 	a.mu.RLock()
-	_, found := a.revoked[s]
+	exp, found := a.revoked[s]
 	rc := a.redis
 	pref := a.prefix
 	a.mu.RUnlock()
-	if found {
+	if found && exp.After(now) {
 		return true
 	}
 	if rc != nil {
-		if _, err := rc.Get(ctx, pref+s); err == nil {
+		_, err := rc.Get(ctx, pref+s)
+		if err == nil {
+			return true
+		}
+		if !errors.Is(err, redisclient.ErrNil) {
 			return true
 		}
 	}
 	return false
 }
 
-// RevokedCount returns the number of locally cached revoked serials.
+// RevokedCount returns the number of locally cached non-expired revoked serials.
 func (a *Authority) RevokedCount() int {
 	if a == nil {
 		return 0
 	}
+	now := time.Now().UTC()
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return len(a.revoked)
+	n := 0
+	for _, exp := range a.revoked {
+		if exp.After(now) {
+			n++
+		}
+	}
+	return n
 }
 
-// RevokedSerials returns a snapshot of revoked certificate serials for CRL/inspect endpoints.
+// RevokedSerials returns a sorted snapshot of non-expired revoked certificate serials.
 func (a *Authority) RevokedSerials() []string {
 	if a == nil {
 		return nil
 	}
+	now := time.Now().UTC()
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	out := make([]string, 0, len(a.revoked))
-	for s := range a.revoked {
-		out = append(out, s)
+	for s, exp := range a.revoked {
+		if exp.After(now) {
+			out = append(out, s)
+		}
 	}
+	sort.Strings(out)
 	return out
 }
 
-// CRLHandler exposes a read-only JSON revocation list at /ca/crl.
+// CRLHandler exposes a read-only bounded JSON revocation list at /ca/crl.
 func (a *Authority) CRLHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		limit := 10000
+		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 && n < limit {
+				limit = n
+			}
+		}
+		serials := a.RevokedSerials()
+		truncated := false
+		if len(serials) > limit {
+			serials = serials[:limit]
+			truncated = true
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"revoked_serials": a.RevokedSerials(),
+			"revoked_serials": serials,
+			"truncated":       truncated,
 		})
 	})
 }

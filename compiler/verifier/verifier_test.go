@@ -209,3 +209,95 @@ func TestVerifierRejectsSection58Failures(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifierRejectsInvalidClosureCalls(t *testing.T) {
+	makeMod := func(callerCode []byte) *bytecode.Module {
+		return &bytecode.Module{
+			BytecodeVersion: version.BytecodeVersion,
+			EntryPoint:      0,
+			Constants: []bytecode.ConstEntry{
+				{Kind: bytecode.ConstInt, Type: bytecode.TypeInt, IntVal: 42},
+				{Kind: bytecode.ConstString, Type: bytecode.TypeString, StrVal: "oops"},
+			},
+			Functions: []*bytecode.FuncChunk{
+				{
+					ID:         0,
+					Name:       "caller",
+					ReturnType: bytecode.TypeInt,
+					MaxStack:   8,
+					Code:       callerCode,
+				},
+				{
+					ID:         1,
+					Name:       "callee",
+					ParamTypes: []bytecode.TypeTag{bytecode.TypeInt},
+					LocalTypes: []bytecode.TypeTag{bytecode.TypeInt},
+					ReturnType: bytecode.TypeInt,
+					MaxStack:   4,
+					Code: []byte{
+						byte(bytecode.OpLoadLocal), 0, 0,
+						byte(bytecode.OpReturn),
+					},
+				},
+			},
+		}
+	}
+
+	cases := []struct {
+		name string
+		code []byte
+		want string
+	}{
+		{
+			name: "missing closure arg",
+			code: []byte{
+				byte(bytecode.OpMakeClosure), 0, 0, 0, 1, 0, 0,
+				byte(bytecode.OpCallClosure), 0,
+				byte(bytecode.OpReturn),
+			},
+			want: "ELEN-VER-0013",
+		},
+		{
+			name: "excessive closure args",
+			code: []byte{
+				byte(bytecode.OpMakeClosure), 0, 0, 0, 1, 0, 0,
+				byte(bytecode.OpLoadConst), 0, 0, 0, 0,
+				byte(bytecode.OpLoadConst), 0, 0, 0, 0,
+				byte(bytecode.OpCallClosure), 2,
+				byte(bytecode.OpReturn),
+			},
+			want: "ELEN-VER-0013",
+		},
+		{
+			name: "wrong closure arg type",
+			code: []byte{
+				byte(bytecode.OpMakeClosure), 0, 0, 0, 1, 0, 0,
+				byte(bytecode.OpLoadConst), 0, 0, 0, 1,
+				byte(bytecode.OpCallClosure), 1,
+				byte(bytecode.OpReturn),
+			},
+			want: "ELEN-VER-0022",
+		},
+		{
+			name: "non-closure call target",
+			code: []byte{
+				byte(bytecode.OpLoadConst), 0, 0, 0, 0,
+				byte(bytecode.OpCallClosure), 0,
+				byte(bytecode.OpReturn),
+			},
+			want: "ELEN-VER-0022",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bag := source.NewDiagnosticBag(32)
+			if VerifyModule(makeMod(tc.code), DefaultConfig(), bag) {
+				t.Fatalf("expected failure %s, got ok=true", tc.want)
+			}
+			if !hasCode(bag, tc.want) {
+				t.Fatalf("expected %s, got %+v", tc.want, bag.Diagnostics())
+			}
+		})
+	}
+}

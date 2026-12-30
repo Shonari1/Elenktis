@@ -69,7 +69,7 @@ func TestStage10ValidProxyFixturesAndExamples(t *testing.T) {
 		if compBag.HasErrors() {
 			t.Fatalf("compile %s failed: %+v", path, compBag.Diagnostics())
 		}
-		bundle, err := artifacts.LoadBytes(elrpBytes, artifacts.DefaultLoadConfig())
+		bundle, err := artifacts.LoadBytes(elrpBytes, artifacts.DevLoadConfig())
 		if err != nil {
 			t.Fatalf("proxy/artifacts.LoadBytes(%s): %v", path, err)
 		}

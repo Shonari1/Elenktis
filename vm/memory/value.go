@@ -76,6 +76,7 @@ type MapEntry struct {
 type RefTarget struct {
 	Mutable bool
 	Slot    *Value
+	Alive   *bool
 }
 
 // ClosureData captures a bytecode function index and its captured environment values.
@@ -107,6 +108,7 @@ type Value struct {
 	Ref      *RefTarget
 	Closure  *ClosureData
 	Opaque   *OpaqueData
+	ArenaID  uint64
 }
 
 func UnitVal() Value             { return Value{Kind: ValUnit} }

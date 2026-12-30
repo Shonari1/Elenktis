@@ -68,7 +68,11 @@ func registerEncodingAndCollections(reg *capabilities.Registry) {
 		if err != nil {
 			return memory.ErrVal(memory.ErrorVal("JSON_DECODE", err.Error())), nil
 		}
-		return memory.OkVal(goToVMValue(parsed)), nil
+		val, ok := goToVMValueDepth(parsed, 0)
+		if !ok {
+			return memory.ErrVal(memory.ErrorVal("JSON_DECODE", "JSON nesting depth exceeded")), nil
+		}
+		return memory.OkVal(val), nil
 	})
 
 	newSet := func(_ context.Context, _ []memory.Value) (memory.Value, error) {
@@ -186,6 +190,9 @@ func registerTestingAndSecurity(reg *capabilities.Registry) {
 		if len(args) != 1 || args[0].Kind != memory.ValInt {
 			return memory.Value{}, trapErr("security.random.bytes expects Int")
 		}
+		if args[0].Int < 0 || args[0].Int > 65536 {
+			return memory.ErrVal(memory.ErrorVal("RANDOM_ERR", "requested random byte length out of range (0..65536)")), nil
+		}
 		b, err := elcrypto.RandomBytes(int(args[0].Int))
 		if err != nil {
 			return memory.ErrVal(memory.ErrorVal("RANDOM_ERR", err.Error())), nil
@@ -269,36 +276,52 @@ func vmValueToGo(v memory.Value, depth int) (any, error) {
 }
 
 func goToVMValue(v any) memory.Value {
+	val, _ := goToVMValueDepth(v, 0)
+	return val
+}
+
+func goToVMValueDepth(v any, depth int) (memory.Value, bool) {
+	if depth > 64 {
+		return memory.NullVal(), false
+	}
 	switch x := v.(type) {
 	case nil:
-		return memory.NullVal()
+		return memory.NullVal(), true
 	case bool:
-		return memory.BoolVal(x)
+		return memory.BoolVal(x), true
 	case int64:
-		return memory.IntVal(x)
+		return memory.IntVal(x), true
 	case float64:
-		return memory.FloatVal(x)
+		return memory.FloatVal(x), true
 	case json.Number:
 		if i, err := x.Int64(); err == nil {
-			return memory.IntVal(i)
+			return memory.IntVal(i), true
 		}
 		f, _ := x.Float64()
-		return memory.FloatVal(f)
+		return memory.FloatVal(f), true
 	case string:
-		return memory.StringVal(x)
+		return memory.StringVal(x), true
 	case []any:
 		items := make([]memory.Value, len(x))
 		for i, el := range x {
-			items[i] = goToVMValue(el)
+			mv, ok := goToVMValueDepth(el, depth+1)
+			if !ok {
+				return memory.NullVal(), false
+			}
+			items[i] = mv
 		}
-		return memory.ListVal(items)
+		return memory.ListVal(items), true
 	case map[string]any:
 		fields := make(map[string]memory.Value, len(x))
 		for k, mv := range x {
-			fields[k] = goToVMValue(mv)
+			cv, ok := goToVMValueDepth(mv, depth+1)
+			if !ok {
+				return memory.NullVal(), false
+			}
+			fields[k] = cv
 		}
-		return memory.ProxyObjVal("ValidatedBody", fields)
+		return memory.ProxyObjVal("ValidatedBody", fields), true
 	default:
-		return memory.StringVal(fmt.Sprintf("%v", x))
+		return memory.StringVal(fmt.Sprintf("%v", x)), true
 	}
 }

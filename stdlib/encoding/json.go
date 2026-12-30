@@ -72,9 +72,8 @@ func parseStrictFromToken(dec *json.Decoder, tok json.Token, depth int, lim Stri
 		switch t {
 		case '{':
 			obj := make(map[string]any)
-			seen := make(map[string]bool)
 			for dec.More() {
-				if len(seen) >= lim.MaxObjectKeys {
+				if len(obj) >= lim.MaxObjectKeys {
 					return nil, fmt.Errorf("JSON object exceeds maximum keys (%d)", lim.MaxObjectKeys)
 				}
 				kTok, err := dec.Token()
@@ -85,10 +84,9 @@ func parseStrictFromToken(dec *json.Decoder, tok json.Token, depth int, lim Stri
 				if !ok {
 					return nil, fmt.Errorf("JSON object key must be string")
 				}
-				if seen[key] {
+				if _, dup := obj[key]; dup {
 					return nil, fmt.Errorf("duplicate JSON object key %q", key)
 				}
-				seen[key] = true
 				val, err := parseStrictValue(dec, depth+1, lim)
 				if err != nil {
 					return nil, err

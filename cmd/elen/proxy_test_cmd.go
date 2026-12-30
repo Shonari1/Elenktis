@@ -58,7 +58,7 @@ func cmdProxyTest(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 		}
 	}
 
-	bundle, code := loadProxyBundle(target, stderr, jsonMode, "proxy test")
+	bundle, code := loadProxyBundle(target, true, stderr, jsonMode, "proxy test")
 	if code != ExitOK {
 		return code
 	}
@@ -98,11 +98,12 @@ func cmdProxyTest(args []string, stdout, stderr io.Writer, jsonMode bool) int {
 	})
 
 	srv, err := listener.NewServer(listener.Config{
-		Bundle:              testBundle,
-		ProxyName:           spec.Name,
-		DevHTTP:             true,
-		AllowPrivateBackend: true,
-		ReplayStore:         replay.NewMemoryStore(4096, nil),
+		Bundle:                 testBundle,
+		ProxyName:              spec.Name,
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
+		ReplayStore:            replay.NewMemoryStore(4096, nil),
 		Authenticator: authentication.New(authentication.Config{
 			Sessions: sessions,
 			JWT: &authentication.JWTConfig{

@@ -31,15 +31,6 @@ func (b *retryBudget) allow(percent int, now time.Time) bool {
 		b.tokens = 10
 		b.lastRef = now
 	}
-	// Record one primary request credit (scaled by budget percent, capped).
-	credit := float64(percent) / 100.0
-	if credit < 0.05 {
-		credit = 0.05
-	}
-	b.tokens += credit
-	if b.tokens > b.maxTok {
-		b.tokens = b.maxTok
-	}
 	if b.tokens < 1 {
 		return false
 	}
@@ -57,13 +48,15 @@ func (b *retryBudget) recordPrimary(percent int) {
 		b.maxTok = 10
 		b.tokens = 10
 	}
-	b.tokens += float64(percent) / 100.0
+	credit := float64(percent) / 100.0
+	if credit < 0.05 {
+		credit = 0.05
+	}
+	b.tokens += credit
 	if b.tokens > b.maxTok {
 		b.tokens = b.maxTok
 	}
 }
-
-var defaultRetryBudget = &retryBudget{}
 
 // ForwardOrStreamWithRetry wraps ForwardOrStream with opt-in, circuit-breaker-aware retries
 // strictly limited to idempotent GET and HEAD requests.
@@ -92,7 +85,8 @@ func (p *Pool) ForwardOrStreamWithRetry(
 	if maxDelay <= 0 {
 		maxDelay = 500 * time.Millisecond
 	}
-	defaultRetryBudget.recordPrimary(spec.BudgetPercent)
+	entry := p.getOrCreate(dest)
+	entry.retryBudget.recordPrimary(spec.BudgetPercent)
 
 	var lastRes *StreamResult
 	var lastErr error
@@ -108,11 +102,7 @@ func (p *Pool) ForwardOrStreamWithRetry(
 		if ctx != nil && ctx.Err() != nil {
 			break
 		}
-		if !defaultRetryBudget.allow(spec.BudgetPercent, p.nowFunc()()) {
-			break
-		}
-		entry := p.getOrCreate(dest)
-		if !entry.breaker.allow(p.nowFunc()()) {
+		if !entry.retryBudget.allow(spec.BudgetPercent, p.nowFunc()()) {
 			break
 		}
 		wait := computeJitteredDelay(baseDelay, maxDelay, attempt)

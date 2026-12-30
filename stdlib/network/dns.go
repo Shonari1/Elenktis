@@ -14,6 +14,7 @@ import (
 // Config bounds networking dial timeouts, payload sizes, and SSRF policy.
 type Config struct {
 	AllowPrivateIPs bool
+	AllowLoopback   bool
 	DialTimeout     time.Duration
 	RequestTimeout  time.Duration
 	MaxBodyBytes    int64
@@ -26,6 +27,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		AllowPrivateIPs: false,
+		AllowLoopback:   false,
 		DialTimeout:     5 * time.Second,
 		RequestTimeout:  10 * time.Second,
 		MaxBodyBytes:    4 << 20,
@@ -88,6 +90,20 @@ func IsRestrictedIP(ip net.IP) bool {
 	return false
 }
 
+// isIPPermitted checks whether ip is allowed under cfg without widening loopback to private/metadata ranges.
+func isIPPermitted(ip net.IP, cfg Config) bool {
+	if ip == nil {
+		return false
+	}
+	if cfg.AllowPrivateIPs {
+		return true
+	}
+	if cfg.AllowLoopback && ip.IsLoopback() {
+		return true
+	}
+	return !IsRestrictedIP(ip)
+}
+
 // Lookup resolves host subject to context deadline, MaxLookupAddrs, and SSRF policy.
 func Lookup(ctx context.Context, host string, cfg Config) ([]net.IP, error) {
 	cfg = cfg.normalized()
@@ -100,7 +116,7 @@ func Lookup(ctx context.Context, host string, cfg Config) ([]net.IP, error) {
 	}
 
 	if literal := net.ParseIP(host); literal != nil {
-		if !cfg.AllowPrivateIPs && IsRestrictedIP(literal) {
+		if !isIPPermitted(literal, cfg) {
 			return nil, errors.New(errors.CodeForbidden, http.StatusForbidden,
 				fmt.Sprintf("SSRF policy blocked restricted IP address %s", literal))
 		}
@@ -120,7 +136,7 @@ func Lookup(ctx context.Context, host string, cfg Config) ([]net.IP, error) {
 	}
 	out := make([]net.IP, 0, len(addrs))
 	for _, a := range addrs {
-		if !cfg.AllowPrivateIPs && IsRestrictedIP(a.IP) {
+		if !isIPPermitted(a.IP, cfg) {
 			return nil, errors.New(errors.CodeForbidden, http.StatusForbidden,
 				fmt.Sprintf("SSRF policy blocked resolved private/restricted address %s for %q", a.IP, host))
 		}

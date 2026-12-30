@@ -118,6 +118,7 @@ func TestStage15ProductionOpsLoadSharedReplayLifecycleAndDrain(t *testing.T) {
 		ListenAddr:          "127.0.0.1:0",
 		DevHTTP:             true,
 		AllowPrivateBackend: true,
+		PublisherPubKey:     pubPub,
 		Authenticator:       authentication.New(authCfg),
 		ReplayStore:         &replay.DistributedStore{Backend: kvB},
 		Observability:       obsB,

@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 
@@ -77,6 +78,38 @@ func HookSandboxConfig() Config {
 type LoadedProgram struct {
 	Artifact *artifact.DecodedArtifact
 	Module   *bytecode.Module
+}
+
+// VerifyHookSignature verifies that funcID is a synchronous, capture-free hook accepting
+// the exact expected Proxy/Any parameter signature for its binding.
+func (p *LoadedProgram) VerifyHookSignature(funcID uint32, stage string, expectsBody bool) error {
+	if p == nil || p.Module == nil {
+		return fmt.Errorf("hook program missing verified module")
+	}
+	id := int(funcID)
+	if id < 0 || id >= len(p.Module.Functions) || p.Module.Functions[id] == nil {
+		return fmt.Errorf("hook %q references missing function ID %d", stage, funcID)
+	}
+	fn := p.Module.Functions[id]
+	if fn.Async {
+		return fmt.Errorf("hook %q function %q cannot be async", stage, fn.Name)
+	}
+	if fn.CaptureCount != 0 {
+		return fmt.Errorf("hook %q function %q cannot require closure captures", stage, fn.Name)
+	}
+	wantParams := 1
+	if expectsBody {
+		wantParams = 2
+	}
+	if len(fn.ParamTypes) != wantParams {
+		return fmt.Errorf("hook %q function %q expects %d params, binding supplies %d", stage, fn.Name, len(fn.ParamTypes), wantParams)
+	}
+	for i, pt := range fn.ParamTypes {
+		if pt != bytecode.TypeProxy && pt != bytecode.TypeAny {
+			return fmt.Errorf("hook %q function %q param %d must accept Proxy/Any, got %s", stage, fn.Name, i, pt)
+		}
+	}
+	return nil
 }
 
 // LoadArtifact decodes, verifies digest/sections, runs Section 5.8 bytecode verification,

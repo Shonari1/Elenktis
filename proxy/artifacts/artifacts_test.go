@@ -4,6 +4,8 @@ import (
 	"crypto/sha512"
 	"encoding/binary"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -170,9 +172,12 @@ func buildSyntheticArtifact(t *testing.T, kind ArtifactKind, secretInConst strin
 
 func TestLoadBytesVerifiedELRP(t *testing.T) {
 	raw := buildSyntheticArtifact(t, KindELRP, "", nil)
-	bundle, err := LoadBytes(raw, DefaultLoadConfig())
+	if _, err := LoadBytes(raw, DefaultLoadConfig()); err == nil || !strings.Contains(err.Error(), "ELEN-ART-0008") {
+		t.Fatalf("expected DefaultLoadConfig to reject unsigned bundle with ELEN-ART-0008, got %v", err)
+	}
+	bundle, err := LoadBytes(raw, DevLoadConfig())
 	if err != nil {
-		t.Fatalf("LoadBytes failed: %v", err)
+		t.Fatalf("LoadBytes with DevLoadConfig failed: %v", err)
 	}
 	if bundle.Header.Kind != ".elrp" || len(bundle.Header.DigestHex) != 128 {
 		t.Fatalf("unexpected bundle header: %+v", bundle.Header)
@@ -191,14 +196,17 @@ func TestLoadBytesRejectsTamperingSecretsAndNonELRP(t *testing.T) {
 
 	tampered := append([]byte(nil), raw...)
 	tampered[len(tampered)-40] ^= 0x01
-	if _, err := LoadBytes(tampered, DefaultLoadConfig()); err == nil || !strings.Contains(err.Error(), "ELEN-ART-0009") {
+	if _, err := LoadBytes(tampered, DevLoadConfig()); err == nil || !strings.Contains(err.Error(), "ELEN-ART-0009") {
 		t.Fatalf("expected ELEN-ART-0009 digest mismatch, got %v", err)
 	}
 
 	cfg := DefaultLoadConfig()
-	cfg.RequireSignature = true
 	if _, err := LoadBytes(raw, cfg); err == nil || !strings.Contains(err.Error(), "ELEN-ART-0008") {
 		t.Fatalf("expected ELEN-ART-0008 missing signature, got %v", err)
+	}
+	// Even zero-value LoadConfig fails closed when AllowUnsigned is false.
+	if _, err := LoadBytes(raw, LoadConfig{}); err == nil || !strings.Contains(err.Error(), "ELEN-ART-0008") {
+		t.Fatalf("expected zero-value LoadConfig to reject unsigned bundle, got %v", err)
 	}
 
 	signed := buildSyntheticArtifact(t, KindELRP, "", []byte("sig-v1-test"))
@@ -208,12 +216,12 @@ func TestLoadBytesRejectsTamperingSecretsAndNonELRP(t *testing.T) {
 	}
 
 	secretRaw := buildSyntheticArtifact(t, KindELRP, "sk_live_forbidden_secret_value", nil)
-	if _, err := LoadBytes(secretRaw, DefaultLoadConfig()); err == nil || !strings.Contains(err.Error(), "ELEN-ART-0010") {
+	if _, err := LoadBytes(secretRaw, DevLoadConfig()); err == nil || !strings.Contains(err.Error(), "ELEN-ART-0010") {
 		t.Fatalf("expected ELEN-ART-0010 forbidden secret error, got %v", err)
 	}
 
 	elbc := buildSyntheticArtifact(t, KindELBC, "", nil)
-	if _, err := LoadBytes(elbc, DefaultLoadConfig()); err == nil || !strings.Contains(err.Error(), "ELEN-ART-0004") {
+	if _, err := LoadBytes(elbc, DevLoadConfig()); err == nil || !strings.Contains(err.Error(), "ELEN-ART-0004") {
 		t.Fatalf("expected ELEN-ART-0004 for .elbc passed to proxy loader, got %v", err)
 	}
 
@@ -221,5 +229,23 @@ func TestLoadBytesRejectsTamperingSecretsAndNonELRP(t *testing.T) {
 	binary.BigEndian.PutUint32(badSig[len(badSig)-4:], 99)
 	if _, err := LoadBytes(badSig, DefaultLoadConfig()); err == nil || !strings.Contains(err.Error(), "ELEN-ART-0008") {
 		t.Fatalf("expected ELEN-ART-0008 on signature length mismatch, got %v", err)
+	}
+}
+
+func TestLoadFileBoundsAndRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	cfg := DevLoadConfig()
+	cfg.MaxArtifactSize = 1024
+
+	oversized := filepath.Join(dir, "huge.elrp")
+	if err := os.WriteFile(oversized, make([]byte, cfg.MaxArtifactSize+1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFile(oversized, cfg); err == nil || !strings.Contains(err.Error(), "ELEN-ART-0003") {
+		t.Fatalf("expected ELEN-ART-0003 for oversized file, got %v", err)
+	}
+
+	if _, err := LoadFile(dir, cfg); err == nil || !strings.Contains(err.Error(), "ELEN-ART-0003") {
+		t.Fatalf("expected ELEN-ART-0003 for non-regular directory path, got %v", err)
 	}
 }

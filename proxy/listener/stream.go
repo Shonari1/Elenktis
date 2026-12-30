@@ -64,10 +64,14 @@ func (s *Server) handleStreamingResponse(
 			grpcguard.ForwardTrailers(w, res.Stream.Trailer)
 		},
 	)
-	s.finishIdempotency(ctx, idemSt, nil)
 	if streamErr != nil {
+		s.finishIdempotency(ctx, idemSt, nil)
 		s.spans.Record(traceID, "stream", start, "stream_error")
 	} else {
+		s.finishIdempotency(ctx, idemSt, &response.UpstreamResponse{
+			StatusCode: res.Stream.StatusCode,
+			Headers:    res.Headers,
+		})
 		s.spans.Record(traceID, "request", start, "ok")
 	}
 	return written, res.Stream.StatusCode, true

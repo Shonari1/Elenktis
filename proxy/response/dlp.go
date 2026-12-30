@@ -3,6 +3,7 @@ package response
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -60,6 +61,20 @@ func ApplyResponseDLP(up *UpstreamResponse, policy *blueprint.ResponsePolicySpec
 	if err := dec.Decode(&doc); err != nil {
 		if len(policy.Schema) > 0 {
 			return errors.New(errors.CodeBadUpstream, errors.StatusBadUpstream, "upstream response JSON invalid").WithCause(err)
+		}
+		if policy.RedactPatterns {
+			up.Body = []byte(redactString(string(up.Body)))
+			up.Headers.Del("Content-Length")
+		}
+		return nil
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if len(policy.Schema) > 0 {
+			return errors.New(errors.CodeBadUpstream, errors.StatusBadUpstream, "upstream response contains trailing JSON content")
+		}
+		if policy.RedactPatterns {
+			up.Body = []byte(redactString(string(up.Body)))
+			up.Headers.Del("Content-Length")
 		}
 		return nil
 	}

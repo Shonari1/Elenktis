@@ -10,6 +10,7 @@ import (
 	"elenktis/proxy/blueprint"
 	"elenktis/proxy/response"
 	"elenktis/proxy/validation"
+	"elenktis/vm/engine"
 	"elenktis/vm/limits"
 	"elenktis/vm/memory"
 )
@@ -145,5 +146,29 @@ func TestBuildHookContextAndInterpretDecision(t *testing.T) {
 	optRunner := &Runner{opts: Options{NonSecurityStages: map[string]bool{StageAfterResponse: true}}}
 	if err := optRunner.interpretDecision(StageAfterResponse, memory.ErrVal(memory.ErrorVal("LOG", "telemetry blip"))); err != nil {
 		t.Fatalf("expected explicit non-security stage to allow fail-open telemetry, got %v", err)
+	}
+}
+
+func TestFailOpenBlockedOnSecurityCriticalStages(t *testing.T) {
+	critical := []string{StageAfterAuthentication, StageAfterSchemaValidation, StageBeforeForward}
+	bundle := &artifacts.VerifiedBundle{RawBytes: []byte("non-empty")}
+	for _, stage := range critical {
+		_, err := NewRunner(bundle, blueprint.ProxySpec{}, Options{
+			NonSecurityStages: map[string]bool{stage: true},
+		})
+		if err == nil {
+			t.Fatalf("expected NewRunner to reject fail-open config on security-critical stage %q", stage)
+		}
+		forced := &Runner{opts: Options{NonSecurityStages: map[string]bool{stage: true}}}
+		if err := forced.interpretDecision(stage, memory.ErrVal(memory.ErrorVal("AUTH", "denied"))); err == nil {
+			t.Fatalf("expected handleFailure to stay fail-closed on security-critical stage %q", stage)
+		}
+	}
+}
+
+func TestVerifyCompiledHookBindingsRejectsMissingFunc(t *testing.T) {
+	prog := &engine.LoadedProgram{}
+	if err := verifyCompiledHookBindings(prog, []blueprint.HookBinding{{Stage: StageBeforeForward, FuncID: 0}}); err == nil {
+		t.Fatal("expected verifyCompiledHookBindings to reject missing module/function")
 	}
 }

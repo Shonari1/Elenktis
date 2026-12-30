@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -74,27 +75,29 @@ type AuditEvent struct {
 
 // Config configures the Request Proxy HTTP/TLS listener, atomic lifecycle, observability, and admin ops listener.
 type Config struct {
-	Bundle                *artifacts.VerifiedBundle
-	Manager               *lifecycle.Manager
-	ProxyName             string
-	ListenAddr            string
-	DevHTTP               bool
-	TLSConfig             *tls.Config
-	AllowPrivateBackend   bool
-	PublisherPubKey       []byte
-	Authenticator         *authentication.Authenticator
-	SignatureVerifier     *signatures.Verifier
-	ReplayStore           replay.Store
-	RateLimiter           *ratelimit.Limiter
-	TransportPool         *transport.Pool
-	ResourceLoader        ResourceLoader
-	HookRunner            HookRunner
-	NonSecurityHookStages map[string]bool
-	AuditLogger           func(AuditEvent)
-	Observability         *observability.Recorder
-	SubjectSalt           string
-	TrustedProxies        []string
-	DrainTimeout          time.Duration
+	Bundle                  *artifacts.VerifiedBundle
+	Manager                 *lifecycle.Manager
+	ProxyName               string
+	ListenAddr              string
+	DevHTTP                 bool
+	AllowInsecurePublicHTTP bool
+	TLSConfig               *tls.Config
+	AllowPrivateBackend     bool
+	PublisherPubKey         []byte
+	AllowUnsignedArtifacts  bool
+	Authenticator           *authentication.Authenticator
+	SignatureVerifier       *signatures.Verifier
+	ReplayStore             replay.Store
+	RateLimiter             *ratelimit.Limiter
+	TransportPool           *transport.Pool
+	ResourceLoader          ResourceLoader
+	HookRunner              HookRunner
+	NonSecurityHookStages   map[string]bool
+	AuditLogger             func(AuditEvent)
+	Observability           *observability.Recorder
+	SubjectSalt             string
+	TrustedProxies          []string
+	DrainTimeout            time.Duration
 
 	// Isolated Admin / Operations endpoint configuration (Section 13.3: never on public listener).
 	AdminListenAddr        string
@@ -176,7 +179,8 @@ func NewServer(cfg Config) (*Server, error) {
 			return nil, err
 		}
 		mgr = lifecycle.NewManager(snap, lifecycle.ManagerConfig{
-			PublisherPubKey: cfg.PublisherPubKey,
+			PublisherPubKey:        cfg.PublisherPubKey,
+			AllowUnsignedArtifacts: cfg.AllowUnsignedArtifacts,
 			SnapshotOptions: lifecycle.SnapshotOptions{
 				ProxyName:             snap.Proxy.Name,
 				AllowPrivateBackend:   cfg.AllowPrivateBackend,
@@ -196,12 +200,35 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("lifecycle manager has no active policy snapshot")
 	}
 
+	if cfg.Manager == nil {
+		if len(cfg.PublisherPubKey) > 0 {
+			if err := lifecycle.VerifyPublisherSignature(cfg.Bundle.RawBytes, cfg.Bundle.Header.DigestHex, cfg.PublisherPubKey); err != nil {
+				return nil, fmt.Errorf("verify initial .elrp publisher signature: %w", err)
+			}
+		} else if !cfg.AllowUnsignedArtifacts {
+			return nil, fmt.Errorf("production server requires PublisherPubKey (or explicit AllowUnsignedArtifacts for development)")
+		}
+	} else if !cfg.AllowUnsignedArtifacts && !mgr.HasPublisherTrust() {
+		return nil, fmt.Errorf("production lifecycle manager requires PublisherPubKey (or explicit AllowUnsignedArtifacts for development)")
+	}
+
 	addr := cfg.ListenAddr
 	if addr == "" {
 		addr = active.Proxy.Listen
 	}
-	if !cfg.DevHTTP && cfg.TLSConfig == nil {
-		return nil, fmt.Errorf("HTTPS TLSConfig is required unless DevHTTP=true")
+	if cfg.DevHTTP && cfg.TLSConfig != nil {
+		return nil, fmt.Errorf("contradictory configuration: DevHTTP=true cannot be combined with TLSConfig")
+	}
+	if cfg.TLSConfig == nil {
+		if !cfg.DevHTTP {
+			return nil, fmt.Errorf("HTTPS TLSConfig is required unless DevHTTP=true")
+		}
+		if !IsLoopbackListenAddr(addr) && !cfg.AllowInsecurePublicHTTP {
+			return nil, fmt.Errorf("plaintext DevHTTP is restricted to loopback addresses unless AllowInsecurePublicHTTP=true")
+		}
+	}
+	if cfg.AdminListenAddr != "" && cfg.AdminTLSConfig == nil && !IsLoopbackListenAddr(cfg.AdminListenAddr) {
+		return nil, fmt.Errorf("admin listener requires AdminTLSConfig on non-loopback address %q", cfg.AdminListenAddr)
 	}
 
 	auth := cfg.Authenticator
@@ -297,7 +324,6 @@ func NewServer(cfg Config) (*Server, error) {
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       reqTO,
-		WriteTimeout:      reqTO,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    maxHdr,
 	}
@@ -315,7 +341,23 @@ func NewServer(cfg Config) (*Server, error) {
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       15 * time.Second,
 			WriteTimeout:      15 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    maxHdr,
 		}
 	}
 	return srv, nil
+}
+
+// IsLoopbackListenAddr reports whether host:port binds strictly to a loopback interface.
+func IsLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }

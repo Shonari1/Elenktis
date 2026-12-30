@@ -4,6 +4,8 @@ import (
 	"context"
 	stderrors "errors"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -113,9 +115,13 @@ func (s *Server) ensurePolicyExtensions(snap *lifecycle.Snapshot) {
 		}
 	}
 	if snap.Proxy.Threat != nil && snap.Proxy.Threat.Enabled {
-		ts := security.NewThreatScorer(*snap.Proxy.Threat, nil)
-		ts.SetBackend(s.cfg.ThreatBackend)
-		s.threat = ts
+		if s.threat == nil {
+			ts := security.NewThreatScorer(*snap.Proxy.Threat, nil)
+			ts.SetBackend(s.cfg.ThreatBackend)
+			s.threat = ts
+		} else {
+			s.threat.SetBackend(s.cfg.ThreatBackend)
+		}
 	} else {
 		s.threat = nil
 	}
@@ -202,7 +208,7 @@ func (s *Server) enforceRouteExtensions(ctx context.Context, r *http.Request, no
 		}
 	}
 	if route.Request.Upload != nil {
-		if err := validation.InspectUpload(norm.Body, norm.ContentType, r.Header.Get("Content-Digest"), route.Request.Upload); err != nil {
+		if err := validation.InspectUpload(norm.Body, norm.ContentType, norm.Headers.Get("Content-Digest"), route.Request.Upload); err != nil {
 			return 0, err
 		}
 	}
@@ -281,10 +287,11 @@ func (s *Server) beginIdempotency(ctx context.Context, r *http.Request, norm *no
 	if rawKey == "" {
 		return nil, nil, errors.New(errors.CodeMalformedRequest, http.StatusBadRequest, "missing required "+hdr+" header")
 	}
-	scope := route.Request.ID + ":" + rawKey
-	if id != nil && id.Subject != "" {
-		scope = route.Request.ID + ":" + id.Subject + ":" + rawKey
+	subject := ""
+	if id != nil {
+		subject = id.Subject
 	}
+	scope := encodeIdemScope(route.Request.ID, subject, rawKey)
 	fp := idempotency.Fingerprint(norm.Method, norm.CanonicalPath, norm.Body)
 	ttl := time.Duration(spec.TTLNs)
 	existing, created, err := s.idem.Reserve(ctx, scope, fp, ttl)
@@ -319,12 +326,40 @@ func (s *Server) finishIdempotency(ctx context.Context, st *idemState, up *respo
 		_ = s.idem.Release(ctx, st.key)
 		return
 	}
+	safeHdrs := make(map[string]string)
+	for k, vals := range up.Headers {
+		if len(vals) == 0 {
+			continue
+		}
+		lk := strings.ToLower(k)
+		switch lk {
+		case "content-type", "content-length", "transfer-encoding", "connection",
+			"keep-alive", "set-cookie", "idempotency-replayed", "upgrade", "te", "trailer":
+			continue
+		}
+		if strings.HasPrefix(lk, "x-elenktis-internal-") {
+			continue
+		}
+		safeHdrs[k] = vals[len(vals)-1]
+	}
 	_ = s.idem.Complete(ctx, st.key, idempotency.Record{
 		Fingerprint: st.fingerprint,
 		StatusCode:  up.StatusCode,
 		ContentType: up.Headers.Get("Content-Type"),
+		Headers:     safeHdrs,
 		Body:        up.Body,
 	}, st.ttl)
+}
+
+func encodeIdemScope(parts ...string) string {
+	var b strings.Builder
+	for _, p := range parts {
+		b.WriteString(strconv.Itoa(len(p)))
+		b.WriteByte(':')
+		b.WriteString(p)
+		b.WriteByte('|')
+	}
+	return b.String()
 }
 
 func (s *Server) applyFieldCryptoReq(body []byte, route *blueprint.CompiledRoute) ([]byte, error) {

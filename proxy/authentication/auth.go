@@ -1,6 +1,7 @@
 package authentication
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha512"
@@ -8,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -186,17 +188,24 @@ func (a *Authenticator) verifyJWT(token string, now time.Time) (*Identity, error
 	if err != nil {
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "invalid JWT header encoding")
 	}
-	var hdr struct {
-		Alg string `json:"alg"`
-		Kid string `json:"kid"`
-	}
-	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
+	hdrMap, err := decodeStrictJSONObject(hdrBytes)
+	if err != nil {
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "invalid JWT header JSON")
 	}
-	if hdr.Alg == "" || strings.EqualFold(hdr.Alg, "none") {
-		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "unsecured JWT alg=none rejected")
+	var hdr struct {
+		Alg string
+		Kid string
 	}
-	if len(jwtCfg.AllowedAlgs) > 0 && !jwtCfg.AllowedAlgs[hdr.Alg] {
+	if s, ok := hdrMap["alg"].(string); ok {
+		hdr.Alg = s
+	}
+	if s, ok := hdrMap["kid"].(string); ok {
+		hdr.Kid = s
+	}
+	if hdr.Alg == "" || hdr.Alg != strings.TrimSpace(hdr.Alg) || strings.EqualFold(hdr.Alg, "none") {
+		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "unsecured or malformed JWT alg rejected")
+	}
+	if len(jwtCfg.AllowedAlgs) == 0 || !jwtCfg.AllowedAlgs[hdr.Alg] {
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "disallowed JWT signing algorithm")
 	}
 
@@ -217,8 +226,8 @@ func (a *Authenticator) verifyJWT(token string, now time.Time) (*Identity, error
 	if err != nil {
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "invalid JWT claims encoding")
 	}
-	var claims map[string]any
-	if err := json.Unmarshal(claimBytes, &claims); err != nil {
+	claims, err := decodeStrictJSONObject(claimBytes)
+	if err != nil {
 		return nil, errors.New(errors.CodeAuthFailed, errors.StatusAuthOrSigFailure, "invalid JWT claims JSON")
 	}
 	skew := jwtCfg.ClockSkew
@@ -267,10 +276,10 @@ func mergeJWTKeys(base *JWTConfig, jwks *JWKSCache) *JWTConfig {
 
 func mergeKeyMap(static, dynamic map[string][]byte) map[string][]byte {
 	out := make(map[string][]byte, len(static)+len(dynamic))
-	for k, v := range static {
+	for k, v := range dynamic {
 		out[k] = v
 	}
-	for k, v := range dynamic {
+	for k, v := range static {
 		out[k] = v
 	}
 	return out
@@ -307,7 +316,11 @@ func verifyJWTSig(cfg *JWTConfig, alg, kid string, input, sig []byte) error {
 }
 
 func extractBearerToken(r *http.Request) (string, bool) {
-	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	vals := r.Header.Values("Authorization")
+	if len(vals) != 1 {
+		return "", false
+	}
+	auth := strings.TrimSpace(vals[0])
 	if len(auth) < 8 || !strings.EqualFold(auth[:7], "Bearer ") {
 		return "", false
 	}
@@ -316,16 +329,98 @@ func extractBearerToken(r *http.Request) (string, bool) {
 }
 
 func extractSessionTokenWithSource(r *http.Request) (string, bool, bool) {
+	if len(r.Header.Values("Authorization")) > 1 || len(r.Header.Values("X-Elenktis-Session")) > 1 {
+		return "", false, false
+	}
 	if tok, ok := extractBearerToken(r); ok {
 		return tok, false, true
 	}
 	if h := strings.TrimSpace(r.Header.Get("X-Elenktis-Session")); h != "" {
 		return h, false, true
 	}
-	if c, err := r.Cookie("elenktis_session"); err == nil && strings.TrimSpace(c.Value) != "" {
-		return strings.TrimSpace(c.Value), true, true
+	var sessionVal string
+	sessionCount := 0
+	for _, c := range r.Cookies() {
+		if c.Name == "elenktis_session" {
+			sessionCount++
+			sessionVal = strings.TrimSpace(c.Value)
+		}
+	}
+	if sessionCount == 1 && sessionVal != "" {
+		return sessionVal, true, true
 	}
 	return "", false, false
+}
+
+func decodeStrictJSONObject(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	v, err := decodeStrictJSONVal(dec, 0)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("trailing JSON content")
+	}
+	obj, ok := v.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("expected JSON object")
+	}
+	return obj, nil
+}
+
+func decodeStrictJSONVal(dec *json.Decoder, depth int) (any, error) {
+	if depth > 32 {
+		return nil, fmt.Errorf("JSON nesting too deep")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		obj := make(map[string]any)
+		for dec.More() {
+			kTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := kTok.(string)
+			if !ok {
+				return nil, fmt.Errorf("expected string key")
+			}
+			if _, dup := obj[key]; dup {
+				return nil, fmt.Errorf("duplicate JSON key %q", key)
+			}
+			val, err := decodeStrictJSONVal(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			obj[key] = val
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, err
+		}
+		return obj, nil
+	case '[':
+		var arr []any
+		for dec.More() {
+			val, err := decodeStrictJSONVal(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, val)
+		}
+		if _, err := dec.Token(); err != nil {
+			return nil, err
+		}
+		return arr, nil
+	default:
+		return nil, fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
 }
 
 func isStateChangingMethod(m string) bool {

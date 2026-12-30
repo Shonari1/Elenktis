@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"elenktis/runtime/errors"
 )
@@ -196,6 +197,9 @@ func checkSmugglingAndHeaderLimits(r *http.Request, lim Limits) error {
 	if hasTE && hasCL {
 		return errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "conflicting Transfer-Encoding and Content-Length headers")
 	}
+	if len(r.Header.Values("Transfer-Encoding")) > 1 {
+		return errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "duplicate Transfer-Encoding headers")
+	}
 	if len(r.Header.Values("Content-Length")) > 1 {
 		return errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "duplicate Content-Length headers")
 	}
@@ -245,17 +249,14 @@ func canonicalizeRequestPath(u *url.URL) (string, error) {
 	if rawCheck == "" {
 		rawCheck = u.EscapedPath()
 	}
-	if containsCtl(rawCheck) || containsCtl(u.Path) {
-		return "", errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "control character in request path")
+	if err := checkPathEncoding(rawCheck); err != nil {
+		return "", err
 	}
-	lowerRaw := strings.ToLower(rawCheck)
-	if strings.Contains(lowerRaw, "%2e") || strings.Contains(lowerRaw, "%2f") ||
-		strings.Contains(lowerRaw, "%5c") || strings.Contains(rawCheck, "\\") ||
-		strings.Contains(u.Path, "\\") {
-		return "", errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "disallowed encoded traversal or separator in path")
+	if containsCtl(u.Path) || strings.Contains(u.Path, "\\") || strings.Contains(u.Path, "//") {
+		return "", errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "disallowed separator or control character in path")
 	}
-	if strings.Contains(rawCheck, "//") || strings.Contains(u.Path, "//") {
-		return "", errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "empty path segment '//' rejected")
+	if !utf8.ValidString(u.Path) {
+		return "", errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "invalid UTF-8 in request path")
 	}
 	p := u.Path
 	if p == "" {
@@ -264,10 +265,8 @@ func canonicalizeRequestPath(u *url.URL) (string, error) {
 	if p[0] != '/' {
 		return "", errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "request path must start with '/'")
 	}
-	for _, seg := range strings.Split(p[1:], "/") {
-		if seg == "." || seg == ".." {
-			return "", errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "path dot-segment traversal rejected")
-		}
+	if hasDotSegment(p) {
+		return "", errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "path dot-segment traversal rejected")
 	}
 	if len(p) > 1 {
 		p = strings.TrimRight(p, "/")
@@ -276,6 +275,51 @@ func canonicalizeRequestPath(u *url.URL) (string, error) {
 		}
 	}
 	return p, nil
+}
+
+func checkPathEncoding(raw string) error {
+	const maxDecodePasses = 4
+	cur := raw
+	for pass := 0; pass <= maxDecodePasses; pass++ {
+		if containsCtl(cur) {
+			return errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "control character in request path")
+		}
+		if !utf8.ValidString(cur) {
+			return errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "invalid UTF-8 sequence in request path")
+		}
+		lower := strings.ToLower(cur)
+		if strings.Contains(lower, "%2e") || strings.Contains(lower, "%2f") ||
+			strings.Contains(lower, "%5c") || strings.Contains(lower, "%00") ||
+			strings.Contains(cur, "\\") || strings.Contains(cur, "//") ||
+			hasDotSegment(cur) {
+			return errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "disallowed encoded traversal or separator in path")
+		}
+		if !strings.ContainsRune(cur, '%') {
+			return nil
+		}
+		next, err := url.PathUnescape(cur)
+		if err != nil {
+			return errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "malformed percent-encoding in request path")
+		}
+		if next == cur {
+			return nil
+		}
+		cur = next
+	}
+	return errors.New(errors.CodeMalformedRequest, errors.StatusMalformedProtocol, "ambiguous multi-encoded request path rejected")
+}
+
+func hasDotSegment(p string) bool {
+	s := p
+	if strings.HasPrefix(s, "/") {
+		s = s[1:]
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func cleanHeaders(src http.Header) http.Header {
@@ -290,7 +334,7 @@ func cleanHeaders(src http.Header) http.Header {
 	dst := make(http.Header, len(src))
 	for k, vals := range src {
 		lk := strings.ToLower(k)
-		if strippedHeaders[lk] || connDrop[lk] {
+		if strippedHeaders[lk] || connDrop[lk] || strings.HasPrefix(lk, "x-elenktis-internal-") || lk == "x-elenktis-mirror" {
 			continue
 		}
 		dst[k] = append([]string(nil), vals...)

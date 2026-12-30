@@ -52,7 +52,7 @@ func compileBenchELRP(b *testing.B, src string) *artifacts.VerifiedBundle {
 	if err != nil {
 		b.Fatalf("artifact.Encode failed: %v", err)
 	}
-	bundle, err := artifacts.LoadBytes(raw, artifacts.DefaultLoadConfig())
+	bundle, err := artifacts.LoadBytes(raw, artifacts.DevLoadConfig())
 	if err != nil {
 		b.Fatalf("artifacts.LoadBytes failed: %v", err)
 	}
@@ -144,11 +144,12 @@ proxy Edge {
 	})
 
 	srv, err := listener.NewServer(listener.Config{
-		Bundle:              bundle,
-		DevHTTP:             true,
-		AllowPrivateBackend: true,
-		Authenticator:       authentication.New(authentication.Config{Sessions: sessions}),
-		ReplayStore:         replay.NewMemoryStore(200000, nil),
+		Bundle:                 bundle,
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
+		Authenticator:          authentication.New(authentication.Config{Sessions: sessions}),
+		ReplayStore:            replay.NewMemoryStore(200000, nil),
 	})
 	if err != nil {
 		b.Fatalf("NewServer failed: %v", err)

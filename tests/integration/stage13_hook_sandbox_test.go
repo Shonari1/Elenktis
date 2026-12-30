@@ -198,7 +198,7 @@ pub proxy Edge {
 `, backend.URL)
 
 	raw := compileProxySourceToELRP(t, "stage13_hooks", src)
-	bundle, err := artifacts.LoadBytes(raw, artifacts.DefaultLoadConfig())
+	bundle, err := artifacts.LoadBytes(raw, artifacts.DevLoadConfig())
 	if err != nil {
 		t.Fatalf("LoadBytes failed: %v", err)
 	}
@@ -231,11 +231,12 @@ pub proxy Edge {
 	})
 
 	srv, err := listener.NewServer(listener.Config{
-		Bundle:              bundle,
-		DevHTTP:             true,
-		AllowPrivateBackend: true,
-		Authenticator:       authentication.New(authentication.Config{Sessions: sessions}),
-		ReplayStore:         replay.NewMemoryStore(1024, nil),
+		Bundle:                 bundle,
+		DevHTTP:                true,
+		AllowUnsignedArtifacts: true,
+		AllowPrivateBackend:    true,
+		Authenticator:          authentication.New(authentication.Config{Sessions: sessions}),
+		ReplayStore:            replay.NewMemoryStore(1024, nil),
 	})
 	if err != nil {
 		t.Fatalf("NewServer failed: %v", err)

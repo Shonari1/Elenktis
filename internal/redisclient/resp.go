@@ -26,9 +26,17 @@ const (
 	maxRESPBulkBytes = 16 << 20
 	maxRESPArrayLen  = 65536
 	maxRESPLineBytes = 1 << 20
+	maxRESPDepth     = 32
 )
 
 func readRESPReply(r *bufio.Reader) (any, error) {
+	return readRESPReplyDepth(r, 0)
+}
+
+func readRESPReplyDepth(r *bufio.Reader, depth int) (any, error) {
+	if depth > maxRESPDepth {
+		return nil, fmt.Errorf("RESP nesting depth exceeds limit %d", maxRESPDepth)
+	}
 	line, err := readRESPLine(r)
 	if err != nil {
 		return nil, err
@@ -52,8 +60,11 @@ func readRESPReply(r *bufio.Reader) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid RESP bulk length %q: %w", line[1:], err)
 		}
-		if n < 0 {
+		if n == -1 {
 			return nil, ErrNil
+		}
+		if n < 0 {
+			return nil, fmt.Errorf("invalid negative RESP bulk length %d", n)
 		}
 		if n > maxRESPBulkBytes {
 			return nil, fmt.Errorf("RESP bulk payload %d exceeds 16MB limit", n)
@@ -71,15 +82,18 @@ func readRESPReply(r *bufio.Reader) (any, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid RESP array length %q: %w", line[1:], err)
 		}
-		if n < 0 {
+		if n == -1 {
 			return nil, ErrNil
+		}
+		if n < 0 {
+			return nil, fmt.Errorf("invalid negative RESP array length %d", n)
 		}
 		if n > maxRESPArrayLen {
 			return nil, fmt.Errorf("RESP array length %d exceeds limit %d", n, maxRESPArrayLen)
 		}
 		out := make([]any, n)
 		for i := 0; i < n; i++ {
-			v, err := readRESPReply(r)
+			v, err := readRESPReplyDepth(r, depth+1)
 			if err != nil && !errors.Is(err, ErrNil) {
 				return nil, err
 			}

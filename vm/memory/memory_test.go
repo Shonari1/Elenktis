@@ -59,11 +59,95 @@ func TestHeapAndArenaQuotas(t *testing.T) {
 	if err := tr.ExitArena(0); err == nil {
 		t.Fatalf("expected error on ExitArena when empty")
 	}
-	// After arena exit released objects/bytes, fresh heap alloc fits within limits.
-	if err := tr.TrackAlloc(3, 200); err != nil {
-		t.Fatalf("TrackAlloc(3, 200) after arena cleanup failed: %v", err)
+	// ExitArena invalidates the arena lifetime ID and resets scoped arena bytes,
+	// but MUST NOT release cumulative heap accounting so retained objects cannot bypass quotas.
+	objs, bytes := tr.Snapshot()
+	if objs != 2 || bytes != 100 {
+		t.Fatalf("expected heap accounting preserved after ExitArena, got objs=%d bytes=%d", objs, bytes)
+	}
+	// Remaining quota allows only 1 more object (MaxHeapObjects=3).
+	if err := tr.TrackAlloc(1, 100); err != nil {
+		t.Fatalf("expected 1 remaining object alloc to succeed, got %v", err)
 	}
 	if err := tr.TrackAlloc(1, 1); err == nil {
 		t.Fatalf("expected heap object quota exceeded")
+	}
+}
+
+func TestArenaLIFOPromoteAndQuotaBypassBlocked(t *testing.T) {
+	q := limits.DefaultQuotas()
+	q.MaxHeapObjects = 10
+	q.MaxHeapBytes = 512
+	q.MaxArenaBytes = 256
+	q.MaxOpenArenas = 2
+
+	tr := NewTracker(q)
+	id0, err := tr.EnterArena(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1, err := tr.EnterArena(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Non-LIFO exit MUST fail and preserve both open arenas.
+	if err := tr.ExitArena(0); err == nil {
+		t.Fatal("expected non-LIFO ExitArena(0) while arena 1 is active to fail")
+	}
+	if tr.ActiveArenas() != 2 || !tr.IsArenaAlive(id1) {
+		t.Fatal("arena stack corrupted after rejected non-LIFO exit")
+	}
+
+	// Promote value from arena 1 clears ArenaID and validates matching localID.
+	if err := tr.TrackAlloc(1, 64); err != nil {
+		t.Fatal(err)
+	}
+	v := ListVal([]Value{IntVal(7)})
+	v.ArenaID = id1
+	if _, err := tr.PromoteValue(0, v); err == nil {
+		t.Fatal("expected PromoteValue with mismatched localID to fail")
+	}
+	promoted, err := tr.PromoteValue(1, v)
+	if err != nil {
+		t.Fatalf("PromoteValue(1) failed: %v", err)
+	}
+	if promoted.ArenaID != 0 {
+		t.Fatalf("expected promoted value to clear ArenaID, got %d", promoted.ArenaID)
+	}
+
+	// Exiting arena 1 marks id1 dead; CheckValueAlive must trap on unpromoted value.
+	if err := tr.ExitArena(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.CheckValueAlive(v); err == nil {
+		t.Fatal("expected CheckValueAlive to reject value from exited arena")
+	}
+	if err := tr.CheckValueAlive(promoted); err != nil {
+		t.Fatalf("expected promoted value to survive arena exit, got %v", err)
+	}
+	if err := tr.ExitArena(0); err != nil {
+		t.Fatal(err)
+	}
+	if tr.IsArenaAlive(id0) {
+		t.Fatal("expected arena 0 marked dead after exit")
+	}
+
+	// Repeated enter/alloc/exit MUST hit heap quota rather than bypassing it.
+	hitLimit := false
+	for i := 0; i < 20; i++ {
+		if _, err := tr.EnterArena(0); err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.TrackAlloc(1, 64); err != nil {
+			hitLimit = true
+			_ = tr.ExitArena(0)
+			break
+		}
+		if err := tr.ExitArena(0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !hitLimit {
+		t.Fatal("expected repeated enter/alloc/exit loop to hit heap quota limit")
 	}
 }
