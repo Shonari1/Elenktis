@@ -51,12 +51,14 @@ Pass `--json` to any command for structured JSON output. Exit codes: `0` (OK), `
 | :--- | :--- | :--- |
 | `--listen <addr>` | — | Public listener address. |
 | `--tls-cert`, `--tls-key` | — | TLS 1.3 certificate and key (required unless `--dev-http`). |
-| `--dev` / `--dev-http` | — | Local development plaintext mode. |
-| `--allow-private-backends` | — | Allow dialing private/loopback backend IPs in tests/dev. |
+| `--dev` / `--dev-http` | — | Local development plaintext mode (loopback listeners only). |
+| `--allow-insecure-public-http` | — | Explicit override permitting plaintext HTTP on non-loopback listener addresses. |
+| `--allow-unsigned` | — | Explicit dev-only override allowing unsigned `.elrp` bundles (production requires `--publisher-key`). |
+| `--allow-private-backends` | — | Allow dialing private/loopback backend IPs in tests/dev (independent of `InsecureAllowHTTP`). |
 | `--config` / `--auth-config` | JSON file | Load `proxyRuntimeConfig` (JWT, PoP keys, CORS, breakers, adapters). |
 | `--jwks-url <url>` | `ELEN_JWKS_URL` / `jwks_url` | Remote JWKS endpoint for live zero-downtime key rotation (`https://` required unless `--dev-http`). |
 | `--jwks-refresh <dur>` | `jwks_refresh` | JWKS refresh interval (default `5m`). |
-| `--publisher-key <b64>` | `publisher_public_key_b64` | ML-DSA-65 publisher public key for `.elrp` verification. |
+| `--publisher-key <b64>` | `publisher_public_key_b64` | ML-DSA-65 publisher public key for `.elrp` verification (required in production). |
 | `--admin-listen`, `--admin-token` | `ELEN_ADMIN_TOKEN` | Isolated admin control listener & bearer auth. |
 | `--admin-tls-cert`, `--admin-tls-key`, `--admin-client-ca` | `admin_*` | TLS / mTLS for the admin listener. |
 | `--redis-url` | `ELEN_REDIS_URL` / `redis_url` | Shared Redis backend for cluster state. |

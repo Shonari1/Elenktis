@@ -30,3 +30,7 @@ make fmt-check   # verify canonical gofmt formatting
 - **Proxy & Client SDK:** [`docs/proxy/README.md`](docs/proxy/README.md) · [`docs/proxy/FRONTMAN.md`](docs/proxy/FRONTMAN.md) · [`docs/proxy/CLI.md`](docs/proxy/CLI.md)
 - **Internals & Security:** [`docs/compiler/README.md`](docs/compiler/README.md) · [`docs/memory/README.md`](docs/memory/README.md) · [`docs/concurrency/README.md`](docs/concurrency/README.md) · [`docs/security/README.md`](docs/security/README.md)
 - **Operations:** [`docs/operations/DEPLOYMENT.md`](docs/operations/DEPLOYMENT.md) · [`docs/operations/RUNBOOK.md`](docs/operations/RUNBOOK.md) · [`docs/operations/SECURITY_REVIEW.md`](docs/operations/SECURITY_REVIEW.md)
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). The Apache-2.0 license does not grant trademark rights to the name **Elenktis**.

@@ -8,8 +8,8 @@ This document lists every **VM-registered capability** (callable directly from `
 
 Capabilities are governed by `vm/capabilities/registry.go`:
 
-- **`StandardPolicy()`** (CLI / application execution): allows `core`, `core.logging`, `core.result`, `core.collections`, `core.string`, `core.bytes`, `core.math`, `core.time`, `core.uuid`, `core.encoding`, `core.testing`, `core.concurrency`, `network.url`, `network.dns`, `network.tls`, `network.tcp`, `network.http`, `network.websocket`, `security.hash`, `security.signature`, `security.kem`, `security.random`, `security.message`, and `proxy`.
-- **`HookSandboxPolicy()`** (proxy hooks): restricts execution to `core`, `core.logging`, `core.result`, `core.collections`, `core.string`, `core.bytes`, `core.math`, `core.time`, `core.uuid`, `core.encoding`, and `proxy`. **No network, testing, concurrency, or raw CSPRNG access** is granted inside hooks.
+- **`StandardPolicy()`** (CLI / application execution): allows explicit module prefixes `core.logging`, `core.result`, `core.collections`, `core.string`, `core.bytes`, `core.math`, `core.time`, `core.uuid`, `core.encoding`, `core.testing`, `core.concurrency`, `network.url`, `network.dns`, `network.tls`, `network.tcp`, `network.http`, `network.websocket`, `security.hash`, `security.signature`, `security.kem`, `security.random`, `security.message`, and `proxy` (no bare `core` wildcard prefix).
+- **`HookSandboxPolicy()`** (proxy hooks): strict **exact-name allowlist** (zero namespace prefix wildcards) permitting only safe pure/logging/encoding functions from `core.logging`, `core.result`, `core.collections`, `core.string`, `core.bytes`, `core.math`, `core.time`, `core.uuid`, `core.encoding`, plus `proxy.allow` and `proxy.deny`. **No network, testing, concurrency, filesystem, or raw CSPRNG access** is granted inside hooks.
 
 ---
 
@@ -93,7 +93,7 @@ Capabilities are governed by `vm/capabilities/registry.go`:
 
 ### `security.*`
 - `security.hash.sha512(bytes)`, `sha3_256(bytes)`, `sha3_512(bytes)`, `hmac_sha512(key, data)`
-- `security.signature.verify(alg, pub, msg, sig)`
+- `security.signature.verify(pub, msg, sig)` — verifies SPKI-encoded ML-DSA keys or raw ML-DSA-65/ML-DSA-87 public keys.
 - `security.signature.mldsa65_verify(pub, msg, sig)` / `mldsa87_verify(pub, msg, sig)`
 - `security.kem.mlkem768_encapsulate(encap_key)`
 - `security.random.bytes(n)`

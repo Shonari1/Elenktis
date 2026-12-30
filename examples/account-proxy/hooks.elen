@@ -1,0 +1,7 @@
+module account_proxy
+
+import proxy
+
+pub fn validate_profile(ctx: HookContext, body: ValidatedBody) -> Result<HookDecision, Error> {
+    return Ok(proxy.allow())
+}

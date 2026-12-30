@@ -50,14 +50,17 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
       - name: Install Node dependencies
-        run: npm ci --no-fund
+        run: bun install --frozen-lockfile
 
       - name: Audit Node dependencies
-        run: npm audit --audit-level=high
+        run: bun audit --audit-level=high
 
       - name: TypeScript type check
-        run: npm run lint
+        run: bun run lint
 
       - name: Run Frontman WebCrypto, determinism & RFC 9421 tests
         run: node --test tests/frontman/*.test.ts

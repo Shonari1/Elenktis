@@ -1,8 +1,14 @@
 node_modules/
+bin/
 build/
 dist/
 coverage/
 .DS_Store
 *.log
+*.elbc
+*.elrp
+*.elpkg
+*.key
+*.pem
 .env*
 !.env.example
